@@ -45,7 +45,7 @@ export default [ // eslint-disable-line import/no-default-export
 	{
 		// 運用者ローカル one-shot 検証スクリプト (scripts/*.mjs)。secret は env 経由で受け取る。
 		// Node 環境の globals (console / process / fetch 等) を有効化。
-		files: ['scripts/**/*.mjs'],
+		files: ['scripts/**/*.mjs', 'cn/**/*.mjs'],
 		languageOptions: {
 			globals: {
 				console: 'readonly',
@@ -54,6 +54,8 @@ export default [ // eslint-disable-line import/no-default-export
 				URL: 'readonly',
 				URLSearchParams: 'readonly',
 				AbortController: 'readonly',
+				AbortSignal: 'readonly',
+				Buffer: 'readonly',
 				setTimeout: 'readonly',
 				clearTimeout: 'readonly',
 			},

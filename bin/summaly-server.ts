@@ -15,6 +15,8 @@
 import './setup-version.js';
 
 import process from 'node:process';
+import { general } from '../src/general.js';
+import { createPlugins } from '../cn/plugins.mjs';
 import Fastify from 'fastify';
 import Summaly from '../src/index.js';
 import { parseTomlConfig } from './config-loader.js';
@@ -52,6 +54,7 @@ app.setErrorHandler((err, req, reply) => {
 	});
 });
 
+cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general)];
 await app.register(Summaly, cfg.summaly);
 
 const host = cfg.server.host ?? '127.0.0.1';
