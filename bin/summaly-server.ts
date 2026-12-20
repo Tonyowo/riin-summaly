@@ -57,7 +57,7 @@ app.setErrorHandler((err, req, reply) => {
 });
 
 const previews = await openCache('data/public-previews.json');
-app.addHook('onClose', async () => previews.close());
+app.addHook('onClose', async () => previews.flush());
 cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general, undefined, previews)];
 app.addHook('preSerialization', async (req, reply, payload) => {
 	if (req.routeOptions.url !== '/' || reply.statusCode !== 200) return payload;

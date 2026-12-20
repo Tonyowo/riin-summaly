@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, vi } from 'vitest';
@@ -37,26 +37,25 @@ test('retry is deduplicated, persisted and never replaces sensitive previews', a
 	}
 });
 
-test('reviewed entries refresh after six hours and stop on close', async () => {
-	const dir = await mkdtemp(join(tmpdir(), 'catalog-test-'));
-	vi.useFakeTimers();
-	const cache = await openCache(join(dir, 'cache.json'));
+test('discard retired substitutions on disk and keep unrelated entries', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'preview-migration-'));
+	const file = join(dir, 'cache.json');
+	const u = new URL('https://example.org/old');
+	const basic = { url: u.href, description: '未获取到详情' };
 	try {
-		const u = new URL('https://www.iqiyi.com/v_24os2gun17k.html');
-		const fetch = vi.fn(async ms => ({ title: 'Title', description: String(ms) }));
-		const hour = 3600000;
-		await cache.resolve(u, fetch, 500);
-		await vi.advanceTimersByTimeAsync(5 * hour);
-		assert.equal(fetch.mock.calls.length, 1);
-		await vi.advanceTimersByTimeAsync(hour);
-		assert.equal(fetch.mock.calls.length, 2);
-		assert.equal((await cache.resolve(u, fetch, 500)).description, '12000');
-		await cache.close();
-		await vi.advanceTimersByTimeAsync(7 * hour);
-		assert.equal(fetch.mock.calls.length, 2);
+		const initial = await openCache(file);
+		const fetch = async () => ({ title: 'Example', description: 'Story' });
+		await initial.resolve(u, fetch, 1000);
+		await initial.resolve(new URL('https://example.org/other'), fetch, 1000);
+		await initial.flush();
+		const records = JSON.parse(await readFile(file, 'utf8'));
+		records[0][1].catalog = true;
+		await writeFile(file, JSON.stringify(records));
+		const cache = await openCache(file);
+		assert.equal(cache.prefer(basic), basic);
+		await cache.flush();
+		assert.deepEqual(JSON.parse(await readFile(file, 'utf8')), records.slice(1));
 	} finally {
-		vi.useRealTimers();
-		await cache.close();
 		await rm(dir, { recursive: true, force: true });
 	}
 });
