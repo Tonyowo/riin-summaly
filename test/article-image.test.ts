@@ -1,0 +1,27 @@
+import { load } from 'cheerio';
+import { expect, test } from 'vitest';
+import { articleImage } from '@/utils/article-image.js';
+
+function cover(html: string, base = 'https://example.org/post') {
+	return articleImage(load(html), new URL(base));
+}
+
+test('Prefer the post cover over an icon or inline image', () => {
+	expect(cover('<link rel="apple-touch-icon" href="/icon"><meta property="og:image" content="/cover"><article><img src="/photo"></article>')).toBe('https://example.org/cover');
+});
+
+test('Read an article image in JSON-LD without choosing a publisher logo', () => {
+	const html = '<script type="application/ld+json">{"@graph":[{"@type":"Organization","image":"/logo"},{"@type":"NewsArticle","image":[{"url":"/news.jpg"}]}]}</script>';
+	expect(cover(html)).toBe('https://example.org/news.jpg');
+});
+
+test('Prefer full Sina post media and avoid unrelated stories and default tiles', () => {
+	const base = 'https://www.sina.cn/news/detail/123.html';
+	const page = '<script type="application/ld+json">{"@type":"NewsArticle","img":"//n.sinaimg.cn/default/tile.png"}</script><img src="/avatar"><aside><img src="/related"></aside>';
+	expect(cover(page, base)).toBeNull();
+	expect(cover(page + '<div class="article-content"><img src="http://wx1.sinaimg.cn/middle/a.jpg"></div>', base)).toBe('https://wx1.sinaimg.cn/middle/a.jpg');
+});
+
+test('Skip trackers, broken attributes and avatars before lazy-loaded media', () => {
+	expect(cover('<meta property="og:image" content="javascript:void(0)"><article><img width="1" src="/p"><img class="avatar" src="/face"><img data-src="/full" src="/blank.gif"></article>')).toBe('https://example.org/full');
+});

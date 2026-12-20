@@ -80,6 +80,36 @@ async function weibo(u, get) {
 		text, d.pics?.[0]?.large?.url || d.page_info?.page_pic?.url, u);
 }
 
+// Desktop movie pages can redirect to themselves. Resolve the same public
+// numeric ID directly on the mobile site without following arbitrary redirects.
+async function maoyan(u, get) {
+	const news = /^\/(?:films\/|asgard\/)?news\/(\d+)\/?$/.exec(u.pathname);
+	const film = /^\/(?:films|(?:asgard\/)?movie)\/(\d+)(?:\/preview)?\/?$/.exec(u.pathname);
+	if (!news && !film) return null;
+	const target = new URL('https://m.maoyan.com/asgard/' + (news ? 'films/news/' + news[1] : 'movie/' + film[1]));
+	const { body, location, rating } = await get(target.href);
+	if (location) return null;
+	const $ = load(body);
+	const heading = news ? $('h2.title').first().text() : $('.movie-info h1').first().text();
+	const content = news ? $('article.content').first() : $('.movie-info .content,.movie-page .content').first();
+	content.find('script,style').remove();
+	const poster = (news ? content.find('img') : $('img.poster')).toArray()
+		.map(el => $(el).attr('data-src') || $(el).attr('src')).find(src => /^(?:https?:)?\/\//.test(src));
+	const result = card('猫眼电影', heading, content.text() || $('meta[name="description"]').attr('content'), poster, target);
+	if (result && /adult|rta-5042/i.test(rating)) result.sensitive = true;
+	return result;
+}
+
+const drives = new Set(['百度网盘', '阿里云盘', '夸克网盘']);
+
+function shareCard(site, page, u) {
+	if (!drives.has(site)) return page;
+	const title = clean(page?.title);
+	if (title && ![site, site + '分享', u.hostname].includes(title) && !/^(百度网盘|阿里云盘|夸克网盘)[ -]/.test(title)) return page;
+	// A generic landing page does not establish the name or availability of a file.
+	return { ...card(site, site + '分享链接', null, null, u), icon: page?.icon || null, sensitive: page?.sensitive };
+}
+
 // Narrow host and path matches keep homepages and unrelated routes on upstream Summaly.
 const pages = [
 	['微信公众号', ['mp.weixin.qq.com'], /^\/s(?:\/|$)/, '#activity-name', '#js_content', '#js_name'],
@@ -129,6 +159,7 @@ export function parsePage(u, site, body, selectors, $ = load(body)) {
 }
 
 const routes = [
+	['猫眼电影', ['www.maoyan.com', 'maoyan.com', 'm.maoyan.com'], /^\/(?:films\/news|(?:asgard\/)?news|films|(?:asgard\/)?movie)\/\d+(?:\/preview)?\/?$/, maoyan],
 	['哔哩哔哩', ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'], /^\/video\/(?:BV[\da-zA-Z]{10}|av\d+)\/?$/, bilibili],
 	['网易云音乐', ['music.163.com', 'y.music.163.com'], /^\/(?:m\/)?song\/?$/, netease],
 	['微博', ['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn'], /^\/(?:\d+|detail|status)\/[a-zA-Z0-9]+\/?$/, weibo],
@@ -175,7 +206,7 @@ export function createPlugins(general, fetchPage = request) {
 					target.protocol = 'https:';
 				}
 				const result = await parse(target, get);
-				if (result) return result;
+				if (result) return shareCard(name, result, target);
 			} catch { /* Unsupported or unavailable public metadata. */ }
 			const basic = unavailable(u, name, card);
 			let fallback;
@@ -189,7 +220,7 @@ export function createPlugins(general, fetchPage = request) {
 				['知乎', '百度百科', '知乎 - 有问题，就会有答案', u.hostname].includes(clean(fallback.title)))) return basic;
 			if (fallback && blocked.test(clean(fallback.title))) return null;
 			if (fallback?.thumbnail && /\/transparent\.png/i.test(fallback.thumbnail)) fallback.thumbnail = null;
-			return fallback;
+			return shareCard(name, fallback, original);
 		},
 	}));
 }
