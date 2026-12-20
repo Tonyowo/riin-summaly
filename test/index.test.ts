@@ -2925,7 +2925,7 @@ describe('local tests', () => {
 			})();
 
 			app = fastify();
-			app.get('/', (_req, reply) => {
+			app.get('/*', (_req, reply) => {
 				reply.header('content-length', noTitlePdf.length);
 				reply.header('content-type', 'application/pdf');
 				return reply.send(noTitlePdf);
@@ -2933,6 +2933,8 @@ describe('local tests', () => {
 			await app.listen({ port });
 
 			const summary = await summaly(host, { enablePdf: true });
+			const file = await summaly(host + '/release.pdf?ref=abc', { enablePdf: true });
+			expect(file.title).toBe('release.pdf');
 			// hostname フォールバック
 			expect(summary.title).toBe('localhost');
 			expect(summary.icon).toMatch(/^data:image\/svg\+xml;base64,/);

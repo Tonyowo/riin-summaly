@@ -1,6 +1,6 @@
 import * as cheerio from 'cheerio';
 import type Summary from '@/summary.js';
-import type { GeneralScrapingOptions } from '@/general.js';
+import { general, type GeneralScrapingOptions } from '@/general.js';
 import { getJson } from '@/utils/got.js';
 import { PLAYER_ALLOW_OEMBED } from '@/utils/player-allow.js';
 
@@ -69,7 +69,20 @@ export function buildSummaryFromOEmbed(oEmbed: unknown): Summary | null {
 }
 
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
+	const start = Date.now();
 	const oEmbedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(url.href)}`;
 	const oEmbed = await getJson(oEmbedUrl, undefined, opts);
-	return buildSummaryFromOEmbed(oEmbed);
+	const summary = buildSummaryFromOEmbed(oEmbed);
+	if (!summary || (summary.title && summary.thumbnail) || !test(url)) return summary;
+
+	// Scheduled videos sometimes return only an iframe. Keep the validated player.
+	const remaining = (opts?.operationTimeout ?? 4500) - (Date.now() - start);
+	if (remaining < 300) return summary;
+	const page = await general(url, { ...opts, operationTimeout: remaining }).catch(() => null);
+	if (page) {
+		if (!summary.title && page.title !== 'YouTube') summary.title = page.title;
+		if (!summary.thumbnail && page.thumbnail !== page.icon) summary.thumbnail = page.thumbnail;
+		if (page.sensitive) summary.sensitive = true;
+	}
+	return summary;
 }

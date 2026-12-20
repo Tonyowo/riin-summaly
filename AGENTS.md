@@ -29,6 +29,9 @@ Merge `fruitriin/riin-summaly` into `Tonyowo/riin-summaly`'s `custom` branch. Ch
 - **HTTP service.** In `bin/summaly-server.ts`, append `createPlugins(general)` from `cn/plugins.mjs` exactly once, keeping existing plugins and the upstream fallback. Preserve `cn/**/*.mjs` lint coverage. Follow [cn/README.md](cn/README.md) for recovery. Use `cn/install.mjs` only if registration is missing and the entry point is compatible.
 - **Chinese sites.** Preserve the routes and extractors in `cn/plugins.mjs` and `cn/china-pages.mjs`, including Bilibili, Weibo, NetEase Cloud Music, WeChat, Zhihu, Baidu Baike, Jianshu, Maoyan and cloud shares. Keep article-specific covers and titles, reject challenge pages and generic promotions, and retain upstream player data on fallback. Keep short links restricted to the expected site and preserve public-address checks, timeouts and response limits in `cn/request.mjs`.
 - **Article images.** Keep `src/general.ts` wired to `src/utils/article-image.ts`. Prefer post metadata, then JSON-LD or article images including lazy-loaded images and video posters. For Sina, prefer article media over JSON-LD. Skip placeholders, trackers, avatars and related stories. Keep `thumbnail`, `icon` and `sensitive` distinct for Misskey. Card sizing and image-load error handling live in Misskey.
+- **Detail pages.** Preserve Bilibili bangumi media ID checks, Maoyan `/moviedp/` and Weibo `/2/detail/` routes. Support JSON-LD `@type` arrays for Xbox covers. Keep film and game selectors scoped to the relevant hosts so unrelated artwork cannot replace post images.
+- **YouTube.** In `src/plugins/youtube.ts`, fill missing oEmbed fields from the watch page within the remaining timeout. Preserve the validated player and respect sensitive content flags.
+- **PDF.** Keep `[summaly.pdf]` enabled in the wowcool.moe deployment. The example configuration defaults to disabled. When metadata lacks a title, use a safe PDF filename without query parameters, then the hostname.
 - **Direct image links.** Keep raster image handling scoped to the generic preview path in `src/utils/got.ts` and `src/general.ts`. Support JPEG, PNG, GIF, WebP and AVIF even without a filename extension. Require matching MIME type and file signature, reject SVG and mismatched headers, and preserve response size limits. Return the image URL as `thumbnail` and the source hostname as `sitename`.
 - **X previews.** In `src/plugins/twitter.ts`, preserve primary media. On 403 or missing content, try official oEmbed within the remaining timeout using the canonical post URL. Never retry rate limits. Keep the fallback sensitive and use plain text without embedding remote HTML.
 
@@ -36,9 +39,9 @@ After syncing, run these checks from the repository root.
 
 ```sh
 pnpm build
-pnpm exec eslint --quiet src/utils/got.ts test/index.test.ts bin/summaly-server.ts cn/*.mjs src/general.ts src/utils/article-image.ts src/plugins/twitter.ts test/article-image.test.ts test/twitter-oembed.test.ts
-pnpm test cn/plugins.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
-pnpm test test/index.test.ts -t "Direct image previews"
+pnpm exec eslint --quiet src/utils/got.ts test/index.test.ts bin/summaly-server.ts cn/*.mjs src/general.ts src/utils/article-image.ts src/plugins/twitter.ts src/plugins/youtube.ts test/youtube-preview.test.ts test/article-image.test.ts test/twitter-oembed.test.ts
+pnpm test test/youtube-preview.test.ts cn/plugins.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
+pnpm test test/index.test.ts -t "Direct image previews|PDF 対応"
 ```
 
 Before deploying, back up the active configuration and test on a spare loopback port. Verify a Chinese site, a Sina article, an X fallback, a direct JPEG link and an ordinary URL through the HTTP endpoint. Keep the production endpoint at `http://127.0.0.1:8787/` unless explicitly changed. Never overwrite live settings with `cn/config.example.toml` or commit local credentials.
