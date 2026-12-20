@@ -1,3 +1,5 @@
+import { publicPlugins, publicPost } from './public-pages.mjs';
+import { decode } from 'html-entities';
 import { load } from 'cheerio';
 import { baike, jianshu, unavailable } from './china-pages.mjs';
 import { request } from './request.mjs';
@@ -76,6 +78,10 @@ function weiboId(token) {
 async function weibo(u, get) {
 	const token = u.pathname.split('/').filter(Boolean).at(-1);
 	const id = /^\d+$/.test(token) ? token : weiboId(token);
+	if (u.pathname.startsWith('/2/detail/')) {
+		const post = await publicPost(id, get, card).catch(() => null);
+		if (post) return post;
+	}
 	const result = await json(get, 'https://m.weibo.cn/statuses/show?id=' + id);
 	if (result?.ok !== 1 || !result.data?.text) return null;
 	const d = result.data;
@@ -165,7 +171,32 @@ export function parsePage(u, site, body, selectors, $ = load(body)) {
 	return result;
 }
 
+async function publicNews(u, get, name) {
+	const target = new URL(u.origin + u.pathname);
+	if (name === 'Google Play') target.search = '?hl=en&gl=US';
+	const { body, location, rating } = await get(target.href, { english: true });
+	if (name === 'Epic Games' && location) {
+		const redirect = new URL(location, target);
+		if (redirect.origin === target.origin && redirect.pathname === '/auth/login') {
+			const link = card(name, 'Epic Games · 社区帖子', '未获取到正文，请打开原链接查看', null, u);
+			link.icon = 'https://store.epicgames.com/favicon.ico';
+			return link;
+		}
+	}
+	if (location) return null;
+	const $ = load(body);
+	const result = parsePage(target, name, body, ['h1', 'article p', ''], $);
+	if (!result?.thumbnail || !$('meta[property="og:title"]').length) return null;
+	result.title = decode(result.title);
+	if (result.description) result.description = decode(result.description);
+	if (/adult|rta-5042/i.test(rating)) result.sensitive = true;
+	return result;
+}
+
 const routes = [
+	['Epic Games', ['communities.epicgames.com'], /^\/thread\/[\w-]+\/[\w-]+\/?$/, publicNews],
+	['Google Play', ['play.google.com'], /^\/store\/apps\/eventdetails\/\d+\/?$/, publicNews],
+	['Call of Duty', ['www.callofduty.com'], /^\/blog\/\d{4}\/\d{2}\/[\w-]+\/?$/, publicNews],
 	['猫眼电影', ['www.maoyan.com', 'maoyan.com', 'm.maoyan.com'], /^\/(?:films\/news|(?:asgard\/)?news|films|moviedp|(?:asgard\/)?movie)\/\d+(?:\/preview)?\/?$/, maoyan],
 	['哔哩哔哩', ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'], /^\/(?:video\/(?:BV[\da-zA-Z]{10}|av\d+)|bangumi\/media\/md\d+)\/?$/, bilibili],
 	['网易云音乐', ['music.163.com', 'y.music.163.com'], /^\/(?:m\/)?song\/?$/, netease],
@@ -195,11 +226,13 @@ function route(u) {
 
 /** @returns {import("../src/iplugin.js").SummalyPlugin[]} */
 export function createPlugins(general, fetchPage = request) {
-	return routes.map(([name, hosts, path, parse]) => ({
-		name, test: u => valid(u) && (shortHosts.get(u.hostname) === name || (hosts.includes(u.hostname) && path.test(u.pathname))),
+	const plugins = routes.map(([name, hosts, path, parse]) => ({
+		name, skipRedirectResolution: parse === publicNews,
+		test: u => valid(u) && (shortHosts.get(u.hostname) === name || (hosts.includes(u.hostname) && path.test(u.pathname))),
 		async summarize(original, opts) {
 			const start = Date.now();
-			const signal = AbortSignal.timeout(name === '豆瓣' ? 4100 : 2400);
+			const limit = parse === publicNews || name === '豆瓣' ? 4100 : 2400;
+			const signal = AbortSignal.timeout(Math.min(limit, opts.operationTimeout ?? limit));
 			const get = (url, options) => fetchPage(url, signal, options);
 			const u = new URL(original);
 			u.protocol = 'https:';
@@ -212,7 +245,7 @@ export function createPlugins(general, fetchPage = request) {
 					if (route(target)?.[0] !== name) throw Error('Unexpected destination');
 					target.protocol = 'https:';
 				}
-				const result = await parse(target, get);
+				const result = await parse(target, get, name);
 				if (result) return shareCard(name, result, target);
 			} catch { /* Unsupported or unavailable public metadata. */ }
 			const basic = unavailable(u, name, card);
@@ -230,4 +263,20 @@ export function createPlugins(general, fetchPage = request) {
 			return shareCard(name, fallback, original);
 		},
 	}));
+	plugins.push(...publicPlugins(general, fetchPage, card, valid));
+	plugins.push({
+		name: '新浪新闻',
+		test: u => valid(u) && ['www.sina.cn', 'sina.cn'].includes(u.hostname) && /^\/news\/detail\/\d{14,20}\.html$/.test(u.pathname),
+		async summarize(u, opts) {
+			const start = Date.now();
+			const page = await general(u, opts);
+			if (page?.title !== '手机新浪网' || page.sensitive) return page;
+			const id = u.pathname.split('/').pop().split('.')[0];
+			const remaining = (opts.operationTimeout ?? 4500) - (Date.now() - start);
+			if (remaining < 300) return page;
+			const signal = AbortSignal.timeout(Math.min(1800, remaining));
+			return await publicPost(id, url => fetchPage(url, signal), card).catch(() => null) || page;
+		},
+	});
+	return plugins;
 }

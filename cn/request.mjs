@@ -7,7 +7,7 @@ export function publicAddress(address) {
 	return ipaddr.process(address).range() === 'unicast';
 }
 
-export async function request(url, signal, { probeImage = false } = {}) {
+export async function request(url, signal, { probeImage = false, english = false } = {}) {
 	const u = new URL(url);
 	if (u.protocol !== 'https:' || u.port || u.username || u.password) throw Error('Invalid URL');
 	if (probeImage) {
@@ -23,7 +23,7 @@ export async function request(url, signal, { probeImage = false } = {}) {
 		get(u, {
 			agent: false, signal, family: 4, autoSelectFamily: false,
 			lookup: (_host, _options, done) => done(null, target.address, 4),
-			headers: { 'Accept-Language': 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity' },
+			headers: { 'Accept-Language': english ? 'en-US,en;q=0.8' : 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity' },
 		}, resolve).on('error', reject);
 	});
 	const { statusCode, headers } = response;
