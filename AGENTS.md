@@ -37,12 +37,14 @@ Merge `fruitriin/riin-summaly` into `Tonyowo/riin-summaly`'s `custom` branch. Ch
 
 - **Public pages and restricted links.** Keep `cn/public-pages.mjs` registered through `cn/plugins.mjs`. Match Epic offers by product slug and isolate the original Weibo post from recommendations. Preserve the Google Play, Epic community and Call of Duty routes and the scoped game announcement image selectors. For supported slow or restricted pages, keep the four-second fallback deadline and explicitly label missing details. Never present a login or region notice as article content.
 
+- **Site icons.** Keep the Fastify `preSerialization` hook in `bin/summaly-server.ts` wired to `withSiteIcon` in `cn/site-icons.mjs` for successful previews on `/`. Verify this separately after running `cn/install.mjs`, which only restores plugin registration. Preserve the post thumbnail and working site icons. Keep the official China Film Administration and 魔域 icons, the verified parent domain for the Death Note exhibition, and the fallback domains for Fathom, Peacock and Fortnite. Only send the hostname to Google S2, never the full URL or query. Retain the sensitive-content, IP and local hostname exclusions. Check the resulting icons through Misskey's media proxy.
+
 After syncing, run these checks from the repository root.
 
 ```sh
 pnpm build
 pnpm exec eslint --quiet src/utils/got.ts test/index.test.ts bin/summaly-server.ts cn/*.mjs src/general.ts src/utils/article-image.ts src/plugins/twitter.ts src/plugins/youtube.ts test/youtube-preview.test.ts test/article-image.test.ts test/twitter-oembed.test.ts
-pnpm test test/youtube-preview.test.ts cn/plugins.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
+pnpm test test/youtube-preview.test.ts cn/plugins.test.mjs cn/site-icons.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
 pnpm test test/index.test.ts -t "Direct image previews|PDF 対応"
 ```
 

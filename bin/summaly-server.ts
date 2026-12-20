@@ -17,6 +17,7 @@ import './setup-version.js';
 import process from 'node:process';
 import { general } from '../src/general.js';
 import { createPlugins } from '../cn/plugins.mjs';
+import { withSiteIcon } from '../cn/site-icons.mjs';
 import Fastify from 'fastify';
 import Summaly from '../src/index.js';
 import { parseTomlConfig } from './config-loader.js';
@@ -55,6 +56,10 @@ app.setErrorHandler((err, req, reply) => {
 });
 
 cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general)];
+app.addHook('preSerialization', async (req, reply, payload) => {
+	if (req.routeOptions.url !== '/' || reply.statusCode !== 200) return payload;
+	return withSiteIcon(payload);
+});
 await app.register(Summaly, cfg.summaly);
 
 const host = cfg.server.host ?? '127.0.0.1';
