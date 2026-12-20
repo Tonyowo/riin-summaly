@@ -282,3 +282,42 @@ test('restricted pages never borrow content from another service', async () => {
 		assert.deepEqual(valid, { title: 'Article', description: 'Original', sitename: site });
 	}
 });
+
+test('restricted public pages keep the original link without challenge metadata or retries', async () => {
+	for (const [url, statusCode] of [
+		['https://www.reuters.com/lifestyle/example-2026-12-20/', 401],
+		['https://gkids.com/2026/12/17/example/', 402],
+		['https://www.docnrollfestival.com/films', 403],
+		['https://www.vscinemas.com.tw/film/detail.aspx?id=8941', 403],
+		['https://armbat-web.vercel.app/en', 401],
+	]) {
+		let calls = 0;
+		const result = await preview(url, undefined, async u => {
+			assert.equal(u.href, url);
+			calls++;
+			throw Object.assign(new Error('restricted'), { statusCode });
+		});
+		assert.equal(calls, 1);
+		assert.match(result.description, /打开原链接/);
+		assert.equal(result.thumbnail, null);
+		assert.equal(result.player.url, null);
+	}
+});
+
+test('public page fallback preserves real metadata and propagates unexpected failures', async () => {
+	const url = 'https://gkids.com/2026/12/17/example/';
+	const page = { title: 'Look Back', sensitive: true };
+	assert.equal(await preview(url, undefined, () => page), page);
+	for (const title of ['Access Denied', 'Payment Required', 'Just a moment...']) {
+		assert.match((await preview(url, undefined, () => ({ title }))).description, /打开原链接/);
+	}
+	const timeout = await preview(url, undefined, async () => { throw Object.assign(new Error(), { name: 'TimeoutError' }); });
+	assert.match(timeout.description, /打开原链接/);
+	for (const statusCode of [404, 429, 500, undefined]) {
+		await assert.rejects(preview(url, undefined, async () => { throw Object.assign(new Error('unexpected'), { statusCode }); }), /unexpected/);
+	}
+	for (const other of ['https://gkids.com/login', 'https://www.vscinemas.com.tw/film/detail.aspx?id=x',
+		url.replace('gkids', 'user@gkids'), url.replace('gkids.com', 'gkids.com.example')]) {
+		assert.equal(preview(other), undefined);
+	}
+});

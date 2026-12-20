@@ -35,6 +35,11 @@ export async function publicPost(id, get, card) {
 // Match only known public paths. Never label an HTTP error as a successful
 // article fetch or infer availability, pricing, or a publication date.
 const links = [
+	['www.reuters.com', /^\/(?:[\w-]+\/)+[\w-]+-\d{4}-\d{2}-\d{2}\/?$/, 'Reuters', '新闻'],
+	['gkids.com', /^\/\d{4}\/\d{2}\/\d{2}\/[\w-]+\/?$/, 'GKIDS', '新闻'],
+	['www.docnrollfestival.com', /^\/films\/?$/, 'Doc’n Roll Film Festival', '影片列表'],
+	['www.vscinemas.com.tw', /^\/film\/detail\.aspx$/, '威秀影城', '电影详情'],
+	['armbat-web.vercel.app', /^\/en\/?$/, 'armbat-web.vercel.app', '网页'],
 	['www.heroaca.com', /^\/news\/\d+\/?$/, 'ヒロアカ', '新闻'],
 	['communities.epicgames.com', /^\/thread\/[\w-]+\/[\w-]+\/?$/, 'Epic Games', '社区帖子'],
 	['www.chinafilm.gov.cn', /^\/xxgk\/gsxx\/dygyxkz\/\d+\/t\d+_\d+\.html$/, '国家电影局', '公映许可证公示'],
@@ -60,7 +65,8 @@ const originalSites = new Set([
 export function publicPlugins(general, request, card, valid, parsePage, cache) {
 	return links.map(([host, path, site, kind]) => ({
 		name: site, skipRedirectResolution: true,
-		test: u => valid(u) && u.hostname === host && path.test(u.pathname),
+		test: u => valid(u) && u.hostname === host && path.test(u.pathname)
+			&& (host !== 'www.vscinemas.com.tw' || /^\d+$/.test(u.searchParams.get('id'))),
 		async summarize(u, opts) {
 			const start = Date.now();
 			// Misskey stops waiting at 5 s. Leave room for serialization and transport,
@@ -90,12 +96,12 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 			try {
 				page = await Promise.race([general(u, { ...opts, operationTimeout: remaining }), deadline]);
 				const title = page?.title?.trim();
-				if (page && !/^(?:Sorry - Not Allowed|Unavailable In Your Region|Reddit|爱奇艺[-_ ]在线视频网站.*|Access Denied|Just a moment\.\.\.)$/i.test(title || '')) {
+				if (page && !/^(?:Sorry - Not Allowed|Unavailable In Your Region|Reddit|爱奇艺[-_ ]在线视频网站.*|Access Denied|Unauthorized|Payment Required|Sign in|Log in|Just a moment\.\.\.)$/i.test(title || '')) {
 					if (!originalSites.has(host)) return page;
 					if (title && ![site, host, u.href].includes(title)) return { ...page, sitename: site };
 				}
 			} catch (err) {
-				if (![403, 406].includes(err.statusCode) && err.name !== 'TimeoutError') throw err;
+				if (![401, 402, 403, 406].includes(err.statusCode) && err.name !== 'TimeoutError') throw err;
 			} finally {
 				clearTimeout(timer);
 			}
