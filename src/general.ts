@@ -1,6 +1,7 @@
 import { decode as decodeHtml } from 'html-entities';
 import * as cheerio from 'cheerio';
 import type { default as Summary, Player } from '@/summary.js';
+import { articleImage } from '@/utils/article-image.js';
 import { clip } from '@/utils/clip.js';
 import { cleanupTitle } from '@/utils/cleanup-title.js';
 
@@ -362,15 +363,8 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 
 	title = clip(decodeHtml(title), 100);
 
-	let image: string | null | undefined =
-		$('meta[property="og:image"]').attr('content') ||
-		$('meta[name="twitter:image"]').attr('content') ||
-		$('meta[property="twitter:image"]').attr('content') ||
-		$('link[rel="image_src"]').attr('href') ||
-		$('link[rel="apple-touch-icon"]').attr('href') ||
-		$('link[rel="apple-touch-icon image_src"]').attr('href');
-
-	image = image ? tryResolveUrl(image, url.href) : null;
+	const touchIcon = $('link[rel~="apple-touch-icon"]').attr('href');
+	const image = articleImage($, url) ?? (touchIcon ? tryResolveUrl(touchIcon, url.href) : null);
 
 	const playerUrl =
 		(twitterCard !== 'summary_large_image' && $('meta[name="twitter:player"]').attr('content')) ||

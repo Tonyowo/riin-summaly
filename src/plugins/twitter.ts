@@ -15,6 +15,8 @@
  * - 元実装: mei23 fork ([worktrees/mei-summaly/src/plugins/twitter.ts](../../worktrees/mei-summaly/src/plugins/twitter.ts))
  */
 
+import { load } from 'cheerio';
+import { StatusError } from '@/utils/status-error.js';
 import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { getJson } from '@/utils/got.js';
@@ -106,6 +108,23 @@ export function buildSummary(id: string, json: unknown): Summary | null {
 	return summary;
 }
 
+// Only keep plain text from the official public embed. Never insert remote HTML.
+export function fromOEmbed(id: string, data: unknown): Summary | null {
+	if (!data || typeof data !== 'object' || !('html' in data) || typeof data.html !== 'string'
+		|| !('author_name' in data) || typeof data.author_name !== 'string') return null;
+	const $ = load(data.html);
+	const text = $('blockquote.twitter-tweet > p').first();
+	text.find('script, style, iframe').remove();
+	text.find('br').replaceWith('\n');
+	const description = text.text().trim();
+	if (!description || !data.author_name.trim()) return null;
+	return buildSummary(id, {
+		user: { name: data.author_name.trim().slice(0, 100) },
+		text: Array.from(description).slice(0, 500).join(''),
+		possibly_sensitive: true,
+	});
+}
+
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
 	const m = STATUS_RE.exec(url.pathname);
 	if (!m) return null;
@@ -113,6 +132,25 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	const token = calcToken(id);
 	const cdnUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${id}&token=${token}&lang=en`;
 	// referer は公式 widget 経由の体裁（X 側 anti-abuse の通過率を上げる）
-	const json = await getJson(cdnUrl, 'https://platform.twitter.com/embed/index.html', opts);
-	return buildSummary(id, json);
+	const start = Date.now();
+	const budget = opts?.operationTimeout ?? 4500;
+	try {
+		const json = await getJson(cdnUrl, 'https://platform.twitter.com/embed/index.html', opts);
+		const result = buildSummary(id, json);
+		if (result?.description || result?.thumbnail || result?.sensitive) return result;
+	} catch (error) {
+		if (!(error instanceof StatusError) || error.statusCode !== 403) throw error;
+	}
+
+	const remaining = budget - (Date.now() - start);
+	const handle = url.pathname.split('/')[1];
+	if (remaining < 250 || !/^\w{1,15}$/.test(handle)) return null;
+	const params = new URLSearchParams({
+		url: `https://x.com/${handle}/status/${id}`,
+		omit_script: 'true', dnt: 'true',
+	});
+	const data = await getJson(`https://publish.twitter.com/oembed?${params.toString()}`, undefined, {
+		...opts, operationTimeout: remaining,
+	});
+	return fromOEmbed(id, data);
 }

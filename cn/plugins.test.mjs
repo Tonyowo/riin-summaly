@@ -105,3 +105,35 @@ test('Jianshu retains working covers, otherwise uses the note author only', asyn
 		assert.equal(result.sitename, '简书 · 作者');
 	}
 });
+
+test('猫眼桌面新闻和移动新闻解析同一篇文章，忽略通用标题和站点标志', async () => {
+	for (const url of ['https://www.maoyan.com/films/news/42?tracking=abc', 'https://m.maoyan.com/news/42']) {
+		const result = await preview(url, async target => {
+			assert.equal(target, 'https://m.maoyan.com/asgard/films/news/42');
+			return { body: '<title>购票</title><img src="//static.example/logo"><h2 class="title">资讯标题</h2><article class="content">导语<img src="//static.example/news.jpg"></article>' };
+		});
+		assert.equal(result.title, '资讯标题');
+		assert.equal(result.description, '导语');
+		assert.equal(result.thumbnail, 'https://static.example/news.jpg');
+	}
+});
+
+test('猫眼预告页使用对应电影资料，缺少影片信息时回退', async () => {
+	const url = 'https://www.maoyan.com/films/123/preview';
+	const result = await preview(url, async endpoint => {
+		assert.equal(endpoint, 'https://m.maoyan.com/asgard/movie/123');
+		return { body: '<div class="movie-info"><h1>电影名</h1><img class="poster" src="https://static.example/poster"><div class="content">剧情</div></div>' };
+	});
+	assert.equal(result.title, '电影名');
+	assert.equal(result.description, '剧情');
+	assert.equal(result.thumbnail, 'https://static.example/poster');
+	assert.equal(await preview(url, async () => ({ body: '<title>猫眼电影</title>' })), null);
+});
+
+test('网盘通用分享页不展示推广语，保留具体文件标题', async () => {
+	const url = 'https://pan.quark.cn/s/abc';
+	const result = await preview(url, async () => ({ body: '<title>夸克网盘分享</title><meta name="description" content="广告">' }));
+	assert.equal(result.title, '夸克网盘分享链接');
+	assert.equal(result.description, null);
+	assert.equal((await preview(url, async () => ({ body: '<meta property="og:title" content="文件.pdf">' }))).title, '文件.pdf');
+});
