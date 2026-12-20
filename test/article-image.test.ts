@@ -1,6 +1,6 @@
 import { load } from 'cheerio';
 import { expect, test } from 'vitest';
-import { articleImage } from '@/utils/article-image.js';
+import { articleImage, filmDetails } from '@/utils/article-image.js';
 
 function cover(html: string, base = 'https://example.org/post') {
 	return articleImage(load(html), new URL(base));
@@ -24,4 +24,18 @@ test('Prefer full Sina post media and avoid unrelated stories and default tiles'
 
 test('Skip trackers, broken attributes and avatars before lazy-loaded media', () => {
 	expect(cover('<meta property="og:image" content="javascript:void(0)"><article><img width="1" src="/p"><img class="avatar" src="/face"><img data-src="/full" src="/blank.gif"></article>')).toBe('https://example.org/full');
+});
+
+test('Read multi-type Xbox products without selecting the publisher', () => {
+	const graph = [{ '@type': ['Organization'], image: '/logo' }, { '@type': ['Product', 'VideoGame'], image: ['/box'] }];
+	expect(cover('<script type="application/ld+json">' + JSON.stringify({ '@graph': graph }) + '</script>')).toBe('https://example.org/box');
+});
+
+test('Match film detail fields to their specific host', () => {
+	const html = load('<section id="workDetail"><h2>Movie</h2><h4>A<br>B</h4><img src="/uploadfile/master/a.jpg"></section>');
+	expect(filmDetails(html, new URL('https://www.eurospace.co.jp/works/detail.php?w_id=123'))).toMatchObject({
+		title: 'Movie', description: 'A B', image: 'https://www.eurospace.co.jp/uploadfile/master/a.jpg',
+	});
+	expect(filmDetails(html, new URL('https://example.org/works/detail.php'))).toBeNull();
+	expect(cover('<div class="movie-left"><img class="attachment-movie" src="/poster"></div>', 'https://www.imageforum.co.jp/')).toBe('https://www.imageforum.co.jp/poster');
 });

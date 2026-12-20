@@ -137,3 +137,28 @@ test('网盘通用分享页不展示推广语，保留具体文件标题', async
 	assert.equal(result.description, null);
 	assert.equal((await preview(url, async () => ({ body: '<meta property="og:title" content="文件.pdf">' }))).title, '文件.pdf');
 });
+
+test('番剧只接受与链接一致的媒体编号', async () => {
+	const url = 'https://www.bilibili.com/bangumi/media/md123?src=share';
+	const data = { code: 0, result: { media: { media_id: 123, title: '番剧', cover: '//i0.hdslb.com/art.png' } } };
+	const summary = await preview(url, async endpoint => {
+		assert.equal(endpoint, 'https://api.bilibili.com/pgc/review/user?media_id=123');
+		return fixture(data)();
+	});
+	assert.equal(summary.thumbnail, 'https://i0.hdslb.com/art.png');
+	data.result.media.media_id = 321;
+	assert.equal(await preview(url, fixture(data)), null);
+});
+
+test('旧猫眼详情和微博分享路径使用原始编号', async () => {
+	const film = await preview('https://m.maoyan.com/moviedp/456', async endpoint => {
+		assert.equal(endpoint, 'https://m.maoyan.com/asgard/movie/456');
+		return { body: '<div class="movie-info"><h1>电影名</h1></div>' };
+	});
+	assert.equal(film.title, '电影名');
+	const post = await preview('https://weibo.com/2/detail/123/', async endpoint => {
+		assert.equal(endpoint, 'https://m.weibo.cn/statuses/show?id=123');
+		return fixture({ ok: 1, data: { text: '正文' } })();
+	});
+	assert.equal(post.title, '正文');
+});

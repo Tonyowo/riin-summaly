@@ -34,6 +34,13 @@ async function json(fetchPage, url) {
 }
 
 async function bilibili(u, get) {
+	const media = /^\/bangumi\/media\/md(\d+)\/?$/.exec(u.pathname);
+	if (media) {
+		const response = await json(get, 'https://api.bilibili.com/pgc/review/user?media_id=' + media[1]);
+		const item = response?.result?.media;
+		if (response?.code !== 0 || !item || String(item.media_id) !== media[1]) return null;
+		return card('哔哩哔哩', item.title, item.new_ep?.index_show, item.cover || item.horizontal_picture, u);
+	}
 	const id = u.pathname.split('/')[2];
 	const query = id.startsWith('BV') ? 'bvid=' + id : 'aid=' + id.slice(2);
 	const result = await json(get, 'https://api.bilibili.com/x/web-interface/view?' + query);
@@ -67,7 +74,7 @@ function weiboId(token) {
 }
 
 async function weibo(u, get) {
-	const token = u.pathname.split('/')[2];
+	const token = u.pathname.split('/').filter(Boolean).at(-1);
 	const id = /^\d+$/.test(token) ? token : weiboId(token);
 	const result = await json(get, 'https://m.weibo.cn/statuses/show?id=' + id);
 	if (result?.ok !== 1 || !result.data?.text) return null;
@@ -84,7 +91,7 @@ async function weibo(u, get) {
 // numeric ID directly on the mobile site without following arbitrary redirects.
 async function maoyan(u, get) {
 	const news = /^\/(?:films\/|asgard\/)?news\/(\d+)\/?$/.exec(u.pathname);
-	const film = /^\/(?:films|(?:asgard\/)?movie)\/(\d+)(?:\/preview)?\/?$/.exec(u.pathname);
+	const film = /^\/(?:films|moviedp|(?:asgard\/)?movie)\/(\d+)(?:\/preview)?\/?$/.exec(u.pathname);
 	if (!news && !film) return null;
 	const target = new URL('https://m.maoyan.com/asgard/' + (news ? 'films/news/' + news[1] : 'movie/' + film[1]));
 	const { body, location, rating } = await get(target.href);
@@ -159,10 +166,10 @@ export function parsePage(u, site, body, selectors, $ = load(body)) {
 }
 
 const routes = [
-	['猫眼电影', ['www.maoyan.com', 'maoyan.com', 'm.maoyan.com'], /^\/(?:films\/news|(?:asgard\/)?news|films|(?:asgard\/)?movie)\/\d+(?:\/preview)?\/?$/, maoyan],
-	['哔哩哔哩', ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'], /^\/video\/(?:BV[\da-zA-Z]{10}|av\d+)\/?$/, bilibili],
+	['猫眼电影', ['www.maoyan.com', 'maoyan.com', 'm.maoyan.com'], /^\/(?:films\/news|(?:asgard\/)?news|films|moviedp|(?:asgard\/)?movie)\/\d+(?:\/preview)?\/?$/, maoyan],
+	['哔哩哔哩', ['www.bilibili.com', 'm.bilibili.com', 'bilibili.com'], /^\/(?:video\/(?:BV[\da-zA-Z]{10}|av\d+)|bangumi\/media\/md\d+)\/?$/, bilibili],
 	['网易云音乐', ['music.163.com', 'y.music.163.com'], /^\/(?:m\/)?song\/?$/, netease],
-	['微博', ['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn'], /^\/(?:\d+|detail|status)\/[a-zA-Z0-9]+\/?$/, weibo],
+	['微博', ['weibo.com', 'www.weibo.com', 'm.weibo.cn', 'weibo.cn'], /^\/(?:(?:\d+|detail|status)\/[a-zA-Z0-9]+|2\/detail\/\d+)\/?$/, weibo],
 	...pages.map(([site, hosts, path, ...selectors]) => [site, hosts, path, async (u, get) => {
 		if (site === '百度百科') {
 			const entry = await baike(u, get, card).catch(() => null);

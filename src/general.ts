@@ -1,7 +1,7 @@
 import { decode as decodeHtml } from 'html-entities';
 import * as cheerio from 'cheerio';
 import type { default as Summary, Player } from '@/summary.js';
-import { articleImage } from '@/utils/article-image.js';
+import { articleImage, filmDetails } from '@/utils/article-image.js';
 import { clip } from '@/utils/clip.js';
 import { cleanupTitle } from '@/utils/cleanup-title.js';
 
@@ -316,13 +316,14 @@ export async function general(_url: URL | string, opts?: GeneralScrapingOptions)
 }
 
 /**
- * PDF レスポンス専用の Summary を組み立てる。タイトルが取れなければホスト名で代用、
+ * PDF レスポンス専用の Summary を組み立てる。タイトルが取れなければ PDF ファイル名またはホスト名で代用、
  * アイコンは固定の PDF アイコン (data URI)。
  */
 function buildPdfSummary(url: URL, pdf: { title?: string }): Summary {
+	const filename = url.pathname.split('/').pop() ?? '';
 	const title = (pdf.title != null && pdf.title.trim().length > 0)
 		? pdf.title.trim()
-		: url.hostname;
+		: (/^[a-z0-9_. -]{1,96}\.pdf$/i.test(filename) ? filename : url.hostname);
 	return {
 		title,
 		icon: PDF_ICON_DATA_URL,
@@ -375,10 +376,11 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 		return null;
 	}
 
-	title = clip(decodeHtml(title), 100);
+	const film = filmDetails($, url);
+	title = clip(film?.title || decodeHtml(title), 100);
 
 	const touchIcon = $('link[rel~="apple-touch-icon"]').attr('href');
-	const image = articleImage($, url) ?? (touchIcon ? tryResolveUrl(touchIcon, url.href) : null);
+	const image = film?.image ?? articleImage($, url) ?? (touchIcon ? tryResolveUrl(touchIcon, url.href) : null);
 
 	const playerUrl =
 		(twitterCard !== 'summary_large_image' && $('meta[name="twitter:player"]').attr('content')) ||
@@ -400,6 +402,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 		'');
 
 	let description: string | null | undefined =
+		film?.description ||
 		$('meta[property="og:description"]').attr('content') ||
 		$('meta[name="twitter:description"]').attr('content') ||
 		$('meta[property="twitter:description"]').attr('content') ||
