@@ -39,3 +39,10 @@ test('Match film detail fields to their specific host', () => {
 	expect(filmDetails(html, new URL('https://example.org/works/detail.php'))).toBeNull();
 	expect(cover('<div class="movie-left"><img class="attachment-movie" src="/poster"></div>', 'https://www.imageforum.co.jp/')).toBe('https://www.imageforum.co.jp/poster');
 });
+
+test('Game announcements select only in-article images on the matching website', () => {
+	const page = '<img src="/banner.jpg"><div id="maintext"><img src="https://siteres.ztgame.com/announcement.png"></div>';
+	expect(cover(page, 'https://zt.ztgame.com/html/news/1/a.shtml')).toBe('https://siteres.ztgame.com/announcement.png');
+	expect(cover(page)).toBeNull();
+	expect(cover('<div class="sub_p"><img src="https://img4.99.com/my/2026/picture.jpg"></div>', 'https://my.99.com/content/2026/1.shtml')).toBe('https://img4.99.com/my/2026/picture.jpg');
+});

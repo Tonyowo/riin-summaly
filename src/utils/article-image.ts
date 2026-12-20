@@ -72,7 +72,8 @@ export function filmDetails($: CheerioAPI, base: URL) {
 
 const coverSelectors = new Map([
 	['www.imageforum.co.jp', '.movie-left img.attachment-movie'],
-	['zt.ztgame.com', '.detail img[src*="siteres.ztgame.com/"]'],
+	['my.99.com', '.sub_p img[src*=".99.com/my/"]'],
+	['zt.ztgame.com', '#maintext img[src*="siteres.ztgame.com/"], .detail img[src*="siteres.ztgame.com/"]'],
 	['www.psfilmfest.org', '.flexslider .slides .img-wrap img'],
 ]);
 

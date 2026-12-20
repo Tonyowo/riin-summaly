@@ -162,3 +162,64 @@ test('旧猫眼详情和微博分享路径使用原始编号', async () => {
 	});
 	assert.equal(post.title, '正文');
 });
+
+test('Epic 促销列表按商品路径匹配，不显示其他促销或伪造已下架信息', async () => {
+	const url = 'https://store.epicgames.com/zh-CN/p/target-abc123?tracking=private';
+	const offers = [{ productSlug: 'other', title: 'Other' }, {
+		productSlug: 'target-abc123', title: 'Target', keyImages: [{ type: 'OfferImageTall', url: 'https://cdn1.epicgames.com/cover' }],
+	}];
+	const fetch = fixture({ data: { Catalog: { searchStore: { elements: offers } } } });
+	const result = await preview(url, fetch);
+	assert.equal(result.title, 'Target');
+	assert.equal(result.thumbnail, 'https://cdn1.epicgames.com/cover');
+	offers.pop();
+	const restricted = await preview(url, fetch, () => { throw Object.assign(Error(), { statusCode: 403 }); });
+	assert.equal(restricted.thumbnail, null);
+	assert.match(restricted.description, /未获取到详情/);
+	assert.doesNotMatch(restricted.description, /private|Other/);
+	await assert.rejects(preview(url, fetch, () => { throw Error('Missing'); }), /Missing/);
+});
+
+test('微博只取原帖，忽略推荐和头像，新浪正常文章不替换', async () => {
+	const html = '<main><section><div class="f__cardSingle"><img src="/avatar"><div class="a__htmlText">原文</div><img class="b__mediaImg" src="/art.jpg"></div></section><section><div class="f__cardSingle">推荐</div></section></main>';
+	const fetch = async url => {
+		assert.equal(url, 'https://weibo.com/2/detail/1234567890123456');
+		return { body: html };
+	};
+	const url = 'https://www.sina.cn/news/detail/1234567890123456.html';
+	assert.equal((await preview(url, fetch, () => ({ title: '正常标题' }))).title, '正常标题');
+	assert.equal((await preview(url, fetch, () => ({ title: '手机新浪网' }))).description, '原文');
+	assert.equal((await preview('https://weibo.com/2/detail/1234567890123456', fetch)).thumbnail, 'https://weibo.com/art.jpg');
+});
+
+test('Google Play 活动与 Epic 社区只请求匹配的公开路径，不跟随登录链接', async () => {
+	const result = await preview('https://play.google.com/store/apps/eventdetails/123?ref=tracking', async url => {
+		assert.equal(url, 'https://play.google.com/store/apps/eventdetails/123?hl=en&gl=US');
+		return { body: '<meta property="og:title" content="活动"><meta property="og:image" content="/poster">' };
+	});
+	assert.equal(result.title, '活动');
+	const community = await preview('https://communities.epicgames.com/thread/title/id', async () => ({ location: '/auth/login' }));
+	assert.match(community.description, /未获取到正文/);
+	assert.equal(community.player.url, null);
+});
+
+test('地区提示和超时使用链接卡片，不把访问提示当成正文或吞掉其他错误', async () => {
+	const url = 'https://www.peacocktv.com/blog/new-film';
+	const result = await preview(url, null, () => ({ title: 'Unavailable In Your Region', thumbnail: 'https://example.com/ad' }));
+	assert.equal(result.thumbnail, null);
+	assert.match(result.description, /未获取到详情/);
+	const restricted = await preview(url, null, () => { throw Object.assign(Error(), { statusCode: 406 }); });
+	assert.equal(restricted.title, result.title);
+	const slow = 'https://mongrelmedia.com/index.php/filmlink?id=private';
+	const timeout = await preview(slow, null, () => { throw Object.assign(Error(), { name: 'TimeoutError' }); });
+	assert.doesNotMatch(JSON.stringify(timeout), /private/);
+	assert.equal(await preview(slow, null, () => ({ title: 'Film' })).then(x => x.title), 'Film');
+});
+
+test('慢站点在请求预算内返回链接卡片，不等待挂起的图标', async () => {
+	const url = new URL('https://zt.ztgame.com/html/news/123/m_1.shtml');
+	const plugin = createPlugins(() => new Promise(() => {})).find(p => p.test(url));
+	const result = await plugin.summarize(url, { operationTimeout: 20 });
+	assert.equal(result.title, '征途 · 游戏公告');
+	assert.match(result.description, /未获取到详情/);
+}, 1000);

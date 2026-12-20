@@ -35,6 +35,8 @@ Merge `fruitriin/riin-summaly` into `Tonyowo/riin-summaly`'s `custom` branch. Ch
 - **Direct image links.** Keep raster image handling scoped to the generic preview path in `src/utils/got.ts` and `src/general.ts`. Support JPEG, PNG, GIF, WebP and AVIF even without a filename extension. Require matching MIME type and file signature, reject SVG and mismatched headers, and preserve response size limits. Return the image URL as `thumbnail` and the source hostname as `sitename`.
 - **X previews.** In `src/plugins/twitter.ts`, preserve primary media. On 403 or missing content, try official oEmbed within the remaining timeout using the canonical post URL. Never retry rate limits. Keep the fallback sensitive and use plain text without embedding remote HTML.
 
+- **Public pages and restricted links.** Keep `cn/public-pages.mjs` registered through `cn/plugins.mjs`. Match Epic offers by product slug and isolate the original Weibo post from recommendations. Preserve the Google Play, Epic community and Call of Duty routes and the scoped game announcement image selectors. For supported slow or restricted pages, keep the four-second fallback deadline and explicitly label missing details. Never present a login or region notice as article content.
+
 After syncing, run these checks from the repository root.
 
 ```sh
