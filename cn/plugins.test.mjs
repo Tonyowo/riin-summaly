@@ -258,3 +258,61 @@ test('news adapters prefer the article over generic metadata', async () => {
 	}));
 	assert.equal(epic.description, text);
 });
+
+test('catalog routes match exact public paths, strip tracking and validate movie identity', async () => {
+	const url = 'https://www.iqiyi.com/v_24os2gun17k.html';
+	const movie = { '@type': 'Movie', name: 'Movie', datePublished: '2026-07-23', description: 'Plot',
+		url: 'https://www.themoviedb.org/movie/1185806-paw-patrol-the-dino-movie' };
+	const seen = [];
+	const fetch = async target => {
+		seen.push(target);
+		if (target === url) return { body: '<title>爱奇艺-在线视频网站</title>' };
+		return { body: '<meta property="og:image" content="https://media.themoviedb.org/t/p/w500/poster.jpg">' +
+			'<script type="application/ld+json">' + JSON.stringify(movie) + '</script>' };
+	};
+	const page = await preview(url + '?secret=abc', fetch);
+	assert.equal(page.description, 'Plot');
+	assert.deepEqual(seen, [url, movie.url + '?language=zh-CN']);
+	movie.datePublished = '2016-02-10';
+	assert.equal((await preview(url, fetch)).thumbnail, null);
+	seen.length = 0;
+	await preview(url.replace('17k', '17x'), fetch);
+	assert.deepEqual(seen, []);
+});
+
+test('catalog preserves first-party metadata and rejects mismatched games and ceremonies', async () => {
+	const game = 'https://store.epicgames.com/zh-CN/p/plateup-a99631';
+	const original = await preview(game, async () => ({ body: '<meta property="og:title" content="PlateUp!">' +
+		'<meta property="og:description" content="Original"><meta property="og:image" content="/hero.jpg">' }));
+	assert.equal(original.description, 'Original');
+	const wrong = await preview(game, async url => url === game ? { location: '/login' } : fixture({
+		1599600: { success: true, data: { steam_appid: 1, name: 'PlateUp!', short_description: 'Wrong', type: 'game' } },
+	})());
+	assert.equal(wrong.thumbnail, null);
+	const show = 'https://www.paramountpressexpress.com/cbs-entertainment/shows/84th-annual-golden-globes/';
+	const other = await preview(show, async () => ({ body: '<meta property="og:description" content="83rd Annual Golden Globes">' +
+		'<meta property="og:image" content="https://goldenglobes.com/wrong.jpg">' }));
+	assert.equal(other.thumbnail, null);
+});
+
+test('catalog does not resurrect a removed news post or retry rate limits', async () => {
+	for (const statusCode of [404, 410, 429]) {
+		let calls = 0;
+		const result = await preview('https://www.fortnite.com/news/doomsday-descends-into-fortnite-reload', async () => {
+			calls++;
+			throw Object.assign(Error(), { statusCode });
+		});
+		assert.equal(calls, 1);
+		assert.equal(result.thumbnail, null);
+	}
+});
+
+test('a slow primary request still leaves the alternate its own time budget', async () => {
+	const show = 'https://www.paramountpressexpress.com/cbs-entertainment/shows/84th-annual-golden-globes/';
+	const result = await preview(show, async url => {
+		if (url === show) throw Object.assign(Error(), { name: 'AbortError' });
+		return { body: '<meta property="og:description" content="84th Annual Golden Globes">' +
+			'<meta property="og:image" content="https://goldenglobes.com/84.jpg">' };
+	});
+	assert.equal(result.thumbnail, 'https://goldenglobes.com/84.jpg');
+});

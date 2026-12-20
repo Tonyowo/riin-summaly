@@ -36,3 +36,27 @@ test('retry is deduplicated, persisted and never replaces sensitive previews', a
 		await rm(dir, { recursive: true, force: true });
 	}
 });
+
+test('reviewed entries refresh after six hours and stop on close', async () => {
+	const dir = await mkdtemp(join(tmpdir(), 'catalog-test-'));
+	vi.useFakeTimers();
+	const cache = await openCache(join(dir, 'cache.json'));
+	try {
+		const u = new URL('https://www.iqiyi.com/v_24os2gun17k.html');
+		const fetch = vi.fn(async ms => ({ title: 'Title', description: String(ms) }));
+		const hour = 3600000;
+		await cache.resolve(u, fetch, 500);
+		await vi.advanceTimersByTimeAsync(5 * hour);
+		assert.equal(fetch.mock.calls.length, 1);
+		await vi.advanceTimersByTimeAsync(hour);
+		assert.equal(fetch.mock.calls.length, 2);
+		assert.equal((await cache.resolve(u, fetch, 500)).description, '12000');
+		await cache.close();
+		await vi.advanceTimersByTimeAsync(7 * hour);
+		assert.equal(fetch.mock.calls.length, 2);
+	} finally {
+		vi.useRealTimers();
+		await cache.close();
+		await rm(dir, { recursive: true, force: true });
+	}
+});
