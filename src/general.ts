@@ -292,7 +292,21 @@ export async function general(_url: URL | string, opts?: GeneralScrapingOptions)
 		...opts,
 		lang: lang || undefined,
 		followRedirects: undefined,
+		allowDirectImage: true,
 	});
+
+	if (res.imageFormat) {
+		return {
+			title: `${res.imageFormat} 图片`,
+			icon: null,
+			description: null,
+			thumbnail: url.href,
+			sitename: url.hostname,
+			player: { url: null, width: null, height: null, allow: [] },
+			activityPub: null,
+			fediverseCreator: null,
+		};
+	}
 
 	if (res.pdf != null) {
 		return buildPdfSummary(url, res.pdf);

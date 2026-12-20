@@ -176,6 +176,7 @@ export type ScpapingResult = {
 	$: cheerio.CheerioAPI;
 	response: Got.Response<string>;
 	pdf?: { title?: string };
+	imageFormat?: string;
 };
 
 const PDF_PARSE_TIMEOUT_MS = 5000;
@@ -404,11 +405,29 @@ async function fetchResponse(
 	}
 }
 
+// Only the generic preview path accepts standalone raster images.
+const directImageType = /^image\/(jpeg|png|gif|webp|avif)(?:\s*;|$)/i;
+
+function matchesImageHeader(format: string, data: Uint8Array): boolean {
+	const header = Buffer.from(data.subarray(0, 16));
+	switch (format) {
+		case 'jpeg': return header[0] === 0xff && header[1] === 0xd8 && header[2] === 0xff;
+		case 'png': return header.toString('hex', 0, 8) === '89504e470d0a1a0a';
+		case 'gif': return /^GIF8[79]a/.test(header.toString('latin1'));
+		case 'webp': return header.toString('latin1', 0, 4) === 'RIFF' && header.toString('latin1', 8, 12) === 'WEBP';
+		case 'avif': return /^ftypavi[fs]/.test(header.toString('latin1', 4));
+		default: return false;
+	}
+}
+
 export async function scpaping(
 	url: string,
-	opts?: GeneralScrapingOptions,
+	opts?: GeneralScrapingOptions & { allowDirectImage?: boolean },
 ): Promise<ScpapingResult> {
 	const args = getGotOptions(url, opts);
+	if (opts?.allowDirectImage && args.typeFilter) {
+		args.typeFilter = new RegExp(`${args.typeFilter.source}|${directImageType.source}`, 'i');
+	}
 
 	const fallback = buildFallbackConfig(opts);
 	// 動的 import で循環参照を避ける（proxy-fallback.ts / curl-cffi-fetch.ts は got.ts の
@@ -418,6 +437,12 @@ export async function scpaping(
 	const curlCffiCfg = opts?.curlCffiFallback;
 	const proxyCfg = opts?.proxyFallback;
 	const response = await fetchResponse(args, opts, fallback, proxyCfg, curlCffiCfg);
+
+	const format = directImageType.exec(response.headers['content-type'] ?? '')?.[1].toLowerCase();
+	if (opts?.allowDirectImage && format) {
+		if (!matchesImageHeader(format, response.rawBody)) throw new Error(`Rejected by type filter image/${format} (Invalid image header)`);
+		return { body: '', $: cheerio.load(''), response, imageFormat: format.toUpperCase() };
+	}
 
 	// PDF レスポンスは別パスで処理する。
 	// enablePdf が真のときのみ typeFilter で application/pdf を許可しているため、
