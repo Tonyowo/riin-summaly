@@ -1,3 +1,4 @@
+import { source, enrich } from './enrichment.mjs';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { load } from 'cheerio';
 
@@ -34,6 +35,8 @@ export async function publicPost(id, get, card) {
 // Match only known public paths. Never label an HTTP error as a successful
 // article fetch or infer availability, pricing, or a publication date.
 const links = [
+	['www.heroaca.com', /^\/news\/\d+\/?$/, 'ヒロアカ', '新闻'],
+	['communities.epicgames.com', /^\/thread\/[\w-]+\/[\w-]+\/?$/, 'Epic Games', '社区帖子'],
 	['www.chinafilm.gov.cn', /^\/xxgk\/gsxx\/dygyxkz\/\d+\/t\d+_\d+\.html$/, '国家电影局', '公映许可证公示'],
 	['mongrelmedia.com', /^\/index\.php\/filmlink$/, 'Mongrel Media', '电影详情'],
 	['zt.ztgame.com', /^\/html\/news\/\d+\/[\w-]+\.shtml$/, '征途', '游戏公告'],
@@ -49,7 +52,7 @@ const links = [
 	['www.iqiyi.com', /^\/v_\w+\.html$/, '爱奇艺', '视频链接'],
 ];
 
-export function publicPlugins(general, request, card, valid) {
+export function publicPlugins(general, request, card, valid, parsePage, cache) {
 	return links.map(([host, path, site, kind]) => ({
 		name: site, skipRedirectResolution: true,
 		test: u => valid(u) && u.hostname === host && path.test(u.pathname),
@@ -58,6 +61,17 @@ export function publicPlugins(general, request, card, valid) {
 			// Misskey stops waiting at 5 s. Leave room for serialization and transport,
 			// including when general() is still checking a favicon after fetching HTML.
 			const budget = Math.min(4000, opts.operationTimeout ?? 4000);
+			const endpoint = source(u);
+			if (endpoint && u.protocol === 'https:') {
+				const fetch = ms => enrich(u, endpoint, (url, options) => request(url, AbortSignal.timeout(ms), options), card, parsePage);
+				const result = await (cache ? cache.resolve(u, fetch, budget) : fetch(budget)).catch(() => null);
+				if (result) return result;
+				if (host === 'communities.epicgames.com') {
+					const link = card(site, site + ' · ' + kind, '未获取到正文，请打开原链接查看', null, u);
+					link.icon = 'https://store.epicgames.com/favicon.ico';
+					return link;
+				}
+			}
 			if (host === 'store.epicgames.com') {
 				const signal = AbortSignal.timeout(Math.min(1800, budget));
 				const product = await epicProduct(u, url => request(url, signal), card).catch(() => null);

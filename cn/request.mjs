@@ -7,7 +7,7 @@ export function publicAddress(address) {
 	return ipaddr.process(address).range() === 'unicast';
 }
 
-export async function request(url, signal, { probeImage = false, english = false } = {}) {
+export async function request(url, signal, { probeImage = false, english = false, neutral = false } = {}) {
 	const u = new URL(url);
 	if (u.protocol !== 'https:' || u.port || u.username || u.password) throw Error('Invalid URL');
 	if (probeImage) {
@@ -23,13 +23,13 @@ export async function request(url, signal, { probeImage = false, english = false
 		get(u, {
 			agent: false, signal, family: 4, autoSelectFamily: false,
 			lookup: (_host, _options, done) => done(null, target.address, 4),
-			headers: { 'Accept-Language': english ? 'en-US,en;q=0.8' : 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity' },
+			headers: neutral ? { Accept: '*/*', 'User-Agent': 'riin-summaly/1.0 (+https://wowcool.moe)' } : { 'Accept-Language': english ? 'en-US,en;q=0.8' : 'zh-CN,zh;q=0.9', 'Accept-Encoding': 'identity' },
 		}, resolve).on('error', reject);
 	});
 	const { statusCode, headers } = response;
 	if (statusCode < 200 || statusCode >= 400) {
 		response.destroy();
-		throw Error('Page unavailable');
+		throw Object.assign(Error('Page unavailable'), { statusCode });
 	}
 	if (probeImage) {
 		response.destroy();

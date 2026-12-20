@@ -37,6 +37,12 @@ Merge `fruitriin/riin-summaly` into `Tonyowo/riin-summaly`'s `custom` branch. Ch
 
 - **Public pages and restricted links.** Keep `cn/public-pages.mjs` registered through `cn/plugins.mjs`. Match Epic offers by product slug and isolate the original Weibo post from recommendations. Preserve the Google Play, Epic community and Call of Duty routes and the scoped game announcement image selectors. For supported slow or restricted pages, keep the four-second fallback deadline and explicitly label missing details. Never present a login or region notice as article content.
 
+- **Public metadata.** Keep the host and path checks in `cn/public-pages.mjs` ahead of `cn/enrichment.mjs`. Preserve the neutral public HTTPS request mode and address checks in `cn/request.mjs`. Match Letterboxd RSS items by exact story URL, use Reddit oEmbed for title and author only, and never render returned HTML. Keep Mongrel Media's synopsis and poster, Oscars ceremony details for the requested year, Peacock metadata, Epic thread introductions and Heroaca article images. Heroaca may repeat its origin in `og:image`. Prefer the article's own image.
+
+- **Successful previews and retries.** Pass the standalone server's cache into `createPlugins`. For the seven adapters above, keep up to 512 non-sensitive successes in `data/public-previews.json` with hashed URL keys and atomic writes. Keep this runtime file out of Git. Reuse results for one hour and allow stale results up to 24 hours old on transient errors. Retry transient failures once in the background with a 12-second budget, deduplicated by URL with at most three pending retries. Do not retry 401, 403, 404, 410 or 429 responses. Flush pending writes on shutdown.
+
+- **Misskey integration.** Apply `previews.prefer` before `withSiteIcon` so a successful retry can replace an earlier basic response still in memory. Misskey hides text-only fallback cards identified by `未获取到详情`, `未获取到正文` or `未获取到该词条的摘要`. Coordinate changes to these markers with `MkUrlPreview.vue`. Check a successful article, a title-only Reddit attribution and a restricted page in actual notes after syncing.
+
 - **Site icons.** Keep the Fastify `preSerialization` hook in `bin/summaly-server.ts` wired to `withSiteIcon` in `cn/site-icons.mjs` for successful previews on `/`. Verify this separately after running `cn/install.mjs`, which only restores plugin registration. Preserve the post thumbnail and working site icons. Keep the official China Film Administration and 魔域 icons, the verified parent domain for the Death Note exhibition, and the fallback domains for Fathom, Peacock and Fortnite. Only send the hostname to Google S2, never the full URL or query. Retain the sensitive-content, IP and local hostname exclusions. Check the resulting icons through Misskey's media proxy.
 
 After syncing, run these checks from the repository root.
@@ -44,7 +50,7 @@ After syncing, run these checks from the repository root.
 ```sh
 pnpm build
 pnpm exec eslint --quiet src/utils/got.ts test/index.test.ts bin/summaly-server.ts cn/*.mjs src/general.ts src/utils/article-image.ts src/plugins/twitter.ts src/plugins/youtube.ts test/youtube-preview.test.ts test/article-image.test.ts test/twitter-oembed.test.ts
-pnpm test test/youtube-preview.test.ts cn/plugins.test.mjs cn/site-icons.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
+pnpm test test/youtube-preview.test.ts cn/plugins.test.mjs cn/preview-cache.test.mjs cn/site-icons.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
 pnpm test test/index.test.ts -t "Direct image previews|PDF 対応"
 ```
 

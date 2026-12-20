@@ -223,3 +223,38 @@ test('慢站点在请求预算内返回链接卡片，不等待挂起的图标',
 	assert.equal(result.title, '征途 · 游戏公告');
 	assert.match(result.description, /未获取到详情/);
 }, 1000);
+
+test('Letterboxd only accepts the requested story and ignores feed scripts', async () => {
+	const url = 'https://embed.letterboxd.com/cinema/story/show/';
+	const page = await preview(url, async endpoint => {
+		assert.equal(endpoint, 'https://letterboxd.com/cinema/rss/');
+		return { body: '<rss><item><link>https://letterboxd.com/cinema/story/show2/</link><title>Wrong</title></item>' +
+			'<item><link>https://letterboxd.com/cinema/story/show</link><title>Show</title>' +
+			'<description><![CDATA[<p>Details</p><script>bad()</script><img src="/poster.jpg">]]></description></item></rss>' };
+	});
+	assert.equal(page.title, 'Show');
+	assert.equal(page.thumbnail, 'https://letterboxd.com/poster.jpg');
+	assert.equal(page.description, 'Details');
+});
+
+test('Reddit uses only oEmbed title and attribution', async () => {
+	const page = await preview('https://www.reddit.com/r/example/comments/abc/title/', fixture({
+		type: 'rich', provider_name: 'reddit', title: 'Title', author_name: 'Example', html: '<iframe src="bad"></iframe>',
+	}));
+	assert.equal(page.title, 'Title');
+	assert.equal(page.description, '作者：u/Example');
+	assert.equal(page.player.url, null);
+});
+
+test('news adapters prefer the article over generic metadata', async () => {
+	const page = await preview('https://www.heroaca.com/news/123/', async () => ({
+		body: '<article><h3 class="newsDetail__header__title">Movie</h3><div class="newsDetail__text">News<img src="/art.jpg"></div></article>',
+	}));
+	assert.equal(page.thumbnail, 'https://www.heroaca.com/art.jpg');
+	assert.equal(page.title, 'Movie');
+	const text = 'This paragraph has enough text to replace the generic description.';
+	const epic = await preview('https://communities.epicgames.com/thread/name/id', async () => ({
+		body: '<meta property="og:title" content="News"><meta property="og:image" content="/pic"><article><p>Intro</p><p>' + text + '</p></article>',
+	}));
+	assert.equal(epic.description, text);
+});

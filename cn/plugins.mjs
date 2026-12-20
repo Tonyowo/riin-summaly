@@ -175,14 +175,6 @@ async function publicNews(u, get, name) {
 	const target = new URL(u.origin + u.pathname);
 	if (name === 'Google Play') target.search = '?hl=en&gl=US';
 	const { body, location, rating } = await get(target.href, { english: true });
-	if (name === 'Epic Games' && location) {
-		const redirect = new URL(location, target);
-		if (redirect.origin === target.origin && redirect.pathname === '/auth/login') {
-			const link = card(name, 'Epic Games · 社区帖子', '未获取到正文，请打开原链接查看', null, u);
-			link.icon = 'https://store.epicgames.com/favicon.ico';
-			return link;
-		}
-	}
 	if (location) return null;
 	const $ = load(body);
 	const result = parsePage(target, name, body, ['h1', 'article p', ''], $);
@@ -194,7 +186,6 @@ async function publicNews(u, get, name) {
 }
 
 const routes = [
-	['Epic Games', ['communities.epicgames.com'], /^\/thread\/[\w-]+\/[\w-]+\/?$/, publicNews],
 	['Google Play', ['play.google.com'], /^\/store\/apps\/eventdetails\/\d+\/?$/, publicNews],
 	['Call of Duty', ['www.callofduty.com'], /^\/blog\/\d{4}\/\d{2}\/[\w-]+\/?$/, publicNews],
 	['猫眼电影', ['www.maoyan.com', 'maoyan.com', 'm.maoyan.com'], /^\/(?:films\/news|(?:asgard\/)?news|films|moviedp|(?:asgard\/)?movie)\/\d+(?:\/preview)?\/?$/, maoyan],
@@ -225,7 +216,7 @@ function route(u) {
 }
 
 /** @returns {import("../src/iplugin.js").SummalyPlugin[]} */
-export function createPlugins(general, fetchPage = request) {
+export function createPlugins(general, fetchPage = request, cache) {
 	const plugins = routes.map(([name, hosts, path, parse]) => ({
 		name, skipRedirectResolution: parse === publicNews,
 		test: u => valid(u) && (shortHosts.get(u.hostname) === name || (hosts.includes(u.hostname) && path.test(u.pathname))),
@@ -263,7 +254,7 @@ export function createPlugins(general, fetchPage = request) {
 			return shareCard(name, fallback, original);
 		},
 	}));
-	plugins.push(...publicPlugins(general, fetchPage, card, valid));
+	plugins.push(...publicPlugins(general, fetchPage, card, valid, parsePage, cache));
 	plugins.push({
 		name: '新浪新闻',
 		test: u => valid(u) && ['www.sina.cn', 'sina.cn'].includes(u.hostname) && /^\/news\/detail\/\d{14,20}\.html$/.test(u.pathname),
