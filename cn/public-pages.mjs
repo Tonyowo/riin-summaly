@@ -1,3 +1,4 @@
+import { catalogKey, catalogPreview } from './catalog.mjs';
 import { source, enrich } from './enrichment.mjs';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { load } from 'cheerio';
@@ -71,6 +72,13 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 					link.icon = 'https://store.epicgames.com/favicon.ico';
 					return link;
 				}
+			}
+			const key = catalogKey(u);
+			if (key) {
+				const fetch = ms => catalogPreview(key, site, request, card, parsePage, ms);
+				const result = await (cache ? cache.resolve(new URL(key), fetch, budget) : fetch(budget)).catch(() => null);
+				if (result) return result;
+				return card(site, site + ' · ' + kind, '未获取到详情，请打开原链接查看', null, u);
 			}
 			if (host === 'store.epicgames.com') {
 				const signal = AbortSignal.timeout(Math.min(1800, budget));
