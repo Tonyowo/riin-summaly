@@ -2800,6 +2800,39 @@ describe('local tests', () => {
 		});
 	});
 
+	describe('Direct image previews', () => {
+		test('returns a thumbnail for an extensionless JPEG and respects size limits', async () => {
+			app = fastify();
+			app.get('/photo', (_req, reply) => reply.type('image/jpeg; charset=binary').send(Buffer.from('ffd8ffe000104a4649460001ffd9', 'hex')));
+			await app.listen({ port });
+			const url = host + '/photo';
+			expect(await summaly(url)).toMatchObject({ title: 'JPEG 图片', thumbnail: url, description: null });
+			await expect(summaly(url, { contentLengthLimit: 4 })).rejects.toThrow(/maxSize/);
+		});
+
+		test.each([
+			['png', '89504e470d0a1a0a'],
+			['gif', '474946383961'],
+			['webp', '524946460000000057454250'],
+			['avif', '000000186674797061766966'],
+		])('recognizes a %s signature', async (format, signature) => {
+			app = fastify();
+			app.get('/image', (_req, reply) => reply.type('image/' + format).send(Buffer.from(signature, 'hex')));
+			await app.listen({ port });
+			const url = host + '/image';
+			expect(await summaly(url)).toMatchObject({ thumbnail: url, title: format.toUpperCase() + ' 图片' });
+		});
+
+		test('rejects false JPEGs and SVG even for .jpg URLs', async () => {
+			app = fastify();
+			app.get('/bad.jpg', (_req, reply) => reply.type('image/jpeg').send('not an image'));
+			app.get('/svg.jpg', (_req, reply) => reply.type('image/svg+xml').send('<svg/>'));
+			await app.listen({ port });
+			await expect(summaly(host + '/bad.jpg')).rejects.toThrow(/Invalid image header/);
+			await expect(summaly(host + '/svg.jpg')).rejects.toThrow(/Rejected by type filter/);
+		});
+	});
+
 	describe('PDF 対応 (phase5.1)', () => {
 		const pdfBuffer = fs.readFileSync(_dirname + '/pdfs/sample.pdf');
 
