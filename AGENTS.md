@@ -22,6 +22,25 @@ On session start, read these files in order:
 - **Knowhow**: Implementation insights are stored in `docs/knowhow/`
 - **Quality gate**: Build/Lint/Test → Code review → Commit
 
+## Preserve wowcool.moe previews when syncing upstream
+
+Merge `fruitriin/riin-summaly` into `Tonyowo/riin-summaly`'s `custom` branch. Check remote URLs before pushing because `origin` may point to upstream. Review the following behavior even after a clean merge. If upstream moves or replaces an interface, port the behavior and regression tests to its successor. Use `fc7dacf` and `db705a8` as references.
+
+- **HTTP service.** In `bin/summaly-server.ts`, append `createPlugins(general)` from `cn/plugins.mjs` exactly once, keeping existing plugins and the upstream fallback. Preserve `cn/**/*.mjs` lint coverage. Follow [cn/README.md](cn/README.md) for recovery. Use `cn/install.mjs` only if registration is missing and the entry point is compatible.
+- **Chinese sites.** Preserve the routes and extractors in `cn/plugins.mjs` and `cn/china-pages.mjs`, including Bilibili, Weibo, NetEase Cloud Music, WeChat, Zhihu, Baidu Baike, Jianshu, Maoyan and cloud shares. Keep article-specific covers and titles, reject challenge pages and generic promotions, and retain upstream player data on fallback. Keep short links restricted to the expected site and preserve public-address checks, timeouts and response limits in `cn/request.mjs`.
+- **Article images.** Keep `src/general.ts` wired to `src/utils/article-image.ts`. Prefer post metadata, then JSON-LD or article images including lazy-loaded images and video posters. For Sina, prefer article media over JSON-LD. Skip placeholders, trackers, avatars and related stories. Keep `thumbnail`, `icon` and `sensitive` distinct for Misskey. Card sizing and image-load error handling live in Misskey.
+- **X previews.** In `src/plugins/twitter.ts`, preserve primary media. On 403 or missing content, try official oEmbed within the remaining timeout using the canonical post URL. Never retry rate limits. Keep the fallback sensitive and use plain text without embedding remote HTML.
+
+After syncing, run these checks from the repository root.
+
+```sh
+pnpm build
+pnpm exec eslint --quiet bin/summaly-server.ts cn/*.mjs src/general.ts src/utils/article-image.ts src/plugins/twitter.ts test/article-image.test.ts test/twitter-oembed.test.ts
+pnpm test cn/plugins.test.mjs test/article-image.test.ts test/twitter-oembed.test.ts
+```
+
+Before deploying, back up the active configuration and test on a spare loopback port. Verify a Chinese site, a Sina article, an X fallback and an ordinary URL through the HTTP endpoint. Keep the production endpoint at `http://127.0.0.1:8787/` unless explicitly changed. Never overwrite live settings with `cn/config.example.toml` or commit local credentials.
+
 ## Commit Convention
 
 Write commit messages in Japanese:
