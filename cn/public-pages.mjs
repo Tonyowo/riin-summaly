@@ -1,4 +1,3 @@
-import { catalogKey, catalogPreview } from './catalog.mjs';
 import { source, enrich } from './enrichment.mjs';
 import { setTimeout, clearTimeout } from 'node:timers';
 import { load } from 'cheerio';
@@ -53,6 +52,11 @@ const links = [
 	['www.iqiyi.com', /^\/v_\w+\.html$/, '爱奇艺', '视频链接'],
 ];
 
+const originalSites = new Set([
+	'www.iqiyi.com', 'store.epicgames.com', 'www.paramountpressexpress.com',
+	'www.fathomentertainment.com', 'www.fortnite.com',
+]);
+
 export function publicPlugins(general, request, card, valid, parsePage, cache) {
 	return links.map(([host, path, site, kind]) => ({
 		name: site, skipRedirectResolution: true,
@@ -73,13 +77,6 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 					return link;
 				}
 			}
-			const key = catalogKey(u);
-			if (key) {
-				const fetch = ms => catalogPreview(key, site, request, card, parsePage, ms);
-				const result = await (cache ? cache.resolve(new URL(key), fetch, budget) : fetch(budget)).catch(() => null);
-				if (result) return result;
-				return card(site, site + ' · ' + kind, '未获取到详情，请打开原链接查看', null, u);
-			}
 			if (host === 'store.epicgames.com') {
 				const signal = AbortSignal.timeout(Math.min(1800, budget));
 				const product = await epicProduct(u, url => request(url, signal), card).catch(() => null);
@@ -92,7 +89,11 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 			});
 			try {
 				page = await Promise.race([general(u, { ...opts, operationTimeout: remaining }), deadline]);
-				if (page && !/^(?:Sorry - Not Allowed|Unavailable In Your Region|Reddit|爱奇艺-在线视频网站.*|Access Denied|Just a moment\.\.\.)$/i.test(page?.title || '')) return page;
+				const title = page?.title?.trim();
+				if (page && !/^(?:Sorry - Not Allowed|Unavailable In Your Region|Reddit|爱奇艺[-_ ]在线视频网站.*|Access Denied|Just a moment\.\.\.)$/i.test(title || '')) {
+					if (!originalSites.has(host)) return page;
+					if (title && ![site, host, u.href].includes(title)) return { ...page, sitename: site };
+				}
 			} catch (err) {
 				if (![403, 406].includes(err.statusCode) && err.name !== 'TimeoutError') throw err;
 			} finally {

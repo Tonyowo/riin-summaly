@@ -19,7 +19,7 @@ import { load } from 'cheerio';
 import { StatusError } from '@/utils/status-error.js';
 import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
-import { getJson } from '@/utils/got.js';
+import { getJson, getResponse } from '@/utils/got.js';
 
 export const name = 'twitter';
 
@@ -125,6 +125,78 @@ export function fromOEmbed(id: string, data: unknown): Summary | null {
 	});
 }
 
+// Only use media metadata for a post already confirmed by X. Never take
+// the displayed text, author, destination or embed HTML from a mirror.
+function record(value: unknown): Record<string, unknown> | null {
+	return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+
+function matchesPost(value: unknown, handle: string, id: string): boolean {
+	if (typeof value !== 'string') return false;
+	const match = /^https:\/\/(?:twitter|x)\.com\/(\w{1,15})\/status\/(\d{1,20})\/?$/i.exec(value);
+	return !!match && match[1].toLowerCase() === handle.toLowerCase() && match[2] === id;
+}
+
+function verifiedPost(data: Record<string, unknown>, handle: string, id: string): boolean {
+	return data.tweetID === id && matchesPost(data.tweetURL, handle, id) &&
+		typeof data.user_screen_name === 'string' && data.user_screen_name.toLowerCase() === handle.toLowerCase() &&
+		data.possibly_sensitive === false && data.sensitive !== true && !data.retweet && !data.retweetURL;
+}
+
+function imageUrl(value: unknown): string | null {
+	if (typeof value !== 'string' || value.length > 1024) return null;
+	// No avatars, arbitrary destinations, video files or signed query strings.
+	if (!/^https:\/\/pbs\.twimg\.com\/(?:media|card_img|ext_tw_video_thumb|amplify_video_thumb|tweet_video_thumb)\/[\w/-]+(?:\.(?:jpe?g|png|webp))?(?:\?(?:format=(?:jpe?g|png|webp)|name=[\w-]+)(?:&(?:format=(?:jpe?g|png|webp)|name=[\w-]+))?)?$/i.test(value)) return null;
+	return value;
+}
+
+function mediaImages(post: Record<string, unknown>): string[] {
+	if (!Array.isArray(post.media_extended)) return [];
+	const images = new Set<string>();
+	for (const item of post.media_extended.slice(0, 4)) {
+		const media = record(item);
+		if (!media || media.possibly_sensitive === true || media.sensitive === true) return [];
+		const image = media.type === 'image' ? imageUrl(media.url) :
+			media.type === 'video' || media.type === 'gif' ? imageUrl(media.thumbnail_url) : null;
+		if (image) images.add(image);
+	}
+	return Array.from(images);
+}
+
+async function withPostMedia(base: Summary, handle: string, id: string, deadline: number): Promise<Summary> {
+	const remaining = deadline - Date.now();
+	if (remaining < 250 || id.length > 20) return base;
+	try {
+		const data = record(await getJson(`https://api.vxtwitter.com/${handle}/status/${id}`, undefined, {
+			operationTimeout: Math.min(2000, remaining),
+		}));
+		if (!data || !verifiedPost(data, handle, id)) return base;
+		let images = mediaImages(data);
+		let site = base.sitename;
+		// A quote is a separate post. Require an exact, independently confirmed
+		// link from the official embed and an explicit safe flag on both posts.
+		if (!images.length && data.hasMedia === false && Array.isArray(data.media_extended) && data.media_extended.length === 0) {
+			const quote = record(data.qrt);
+			const author = quote?.user_screen_name;
+			const quoteId = quote?.tweetID;
+			const link = base.description?.trim().match(/https:\/\/t\.co\/[a-zA-Z0-9]{1,24}$/)?.[0];
+			const time = deadline - Date.now();
+			if (!quote || typeof author !== 'string' || typeof quoteId !== 'string' || !link || time < 200 ||
+				!verifiedPost(quote, author, quoteId) || data.qrtURL !== `https://twitter.com/i/status/${quoteId}`) return base;
+			const res = await getResponse({ url: link, method: 'HEAD', headers: {}, followRedirects: false, operationTimeout: Math.min(1000, time) });
+			if (res.statusCode < 300 || res.statusCode >= 400 || !matchesPost(res.headers.location, author, quoteId)) return base;
+			images = mediaImages(quote);
+			site = `X · 引用 @${author}`;
+		}
+		if (!images.length) return base;
+		const description = base.description?.replace(/\s*pic\.twitter\.com\/[a-zA-Z0-9]+\s*$/, '').trim();
+		return { ...base, sitename: site, description: description || null, thumbnail: images[0], medias: images, sensitive: false };
+	} catch {
+		// A failed secondary lookup must not discard a valid official preview.
+		return base;
+	}
+}
+
 export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promise<Summary | null> {
 	const m = STATUS_RE.exec(url.pathname);
 	if (!m) return null;
@@ -152,5 +224,9 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	const data = await getJson(`https://publish.twitter.com/oembed?${params.toString()}`, undefined, {
 		...opts, operationTimeout: remaining,
 	});
-	return fromOEmbed(id, data);
+	const base = fromOEmbed(id, data);
+	const embed = record(data);
+	if (!base || embed?.possibly_sensitive === true || embed?.sensitive === true ||
+		!matchesPost(embed?.url, handle, id) || !/(?:pic\.twitter\.com|https:\/\/t\.co)\//i.test(base.description ?? '')) return base;
+	return withPostMedia(base, handle, id, start + budget);
 }
