@@ -16,6 +16,7 @@ import './setup-version.js';
 
 import process from 'node:process';
 import { general } from '../src/general.js';
+import { openCache } from '../cn/preview-cache.mjs';
 import { createPlugins } from '../cn/plugins.mjs';
 import { withSiteIcon } from '../cn/site-icons.mjs';
 import Fastify from 'fastify';
@@ -55,10 +56,12 @@ app.setErrorHandler((err, req, reply) => {
 	});
 });
 
-cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general)];
+const previews = await openCache('data/public-previews.json');
+app.addHook('onClose', async () => previews.flush());
+cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general, undefined, previews)];
 app.addHook('preSerialization', async (req, reply, payload) => {
 	if (req.routeOptions.url !== '/' || reply.statusCode !== 200) return payload;
-	return withSiteIcon(payload);
+	return withSiteIcon(previews.prefer(payload));
 });
 await app.register(Summaly, cfg.summaly);
 
