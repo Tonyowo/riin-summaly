@@ -34,7 +34,20 @@ export async function publicPost(id, get, card) {
 
 // Match only known public paths. Never label an HTTP error as a successful
 // article fetch or infer availability, pricing, or a publication date.
+// These routes may deny automated reads. Keep a source-only card on access
+// restrictions, but let 404/410 propagate and never guess an article title.
+const restricted = [
+	['www.paramountplus.com', /^\/movies\/video\/[\w-]+\/?$/, 'Paramount+', '视频'],
+	['press.oscars.org', /^\/news\/[\w-]+\/?$/, 'Academy Press Office', '新闻'],
+	['www.gamer.ne.jp', /^\/news\/\d+\/?$/, 'Gamer', '新闻'],
+	['www.cineworld.co.uk', /^\/films\/[\w-]+\/?$/, 'Cineworld', '电影'],
+	['www.gematsu.com', /^\/\d{4}\/\d{2}\/[\w-]+\/?$/, 'Gematsu', '新闻'],
+	['people.com', /^\/[\w-]+-\d+\/?$/, 'People', '新闻'],
+];
+const restrictedHosts = new Set(restricted.map(([host]) => host));
 const links = [
+	...restricted,
+	['www.kogyotsushin.com', /^\/archives\/topics\/\w+\/\d{6}\/\d+\.php$/, '興行通信社', 'ニュース'],
 	['www.reuters.com', /^\/(?:[\w-]+\/)+[\w-]+-\d{4}-\d{2}-\d{2}\/?$/, 'Reuters', '新闻'],
 	['gkids.com', /^\/\d{4}\/\d{2}\/\d{2}\/[\w-]+\/?$/, 'GKIDS', '新闻'],
 	['www.docnrollfestival.com', /^\/films\/?$/, 'Doc’n Roll Film Festival', '影片列表'],
@@ -97,8 +110,10 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 				page = await Promise.race([general(u, { ...opts, operationTimeout: remaining }), deadline]);
 				const title = page?.title?.trim();
 				if (page && !/^(?:Sorry - Not Allowed|Unavailable In Your Region|Reddit|爱奇艺[-_ ]在线视频网站.*|Access Denied|Unauthorized|Payment Required|Sign in|Log in|Just a moment\.\.\.)$/i.test(title || '')) {
-					if (!originalSites.has(host)) return page;
-					if (title && ![site, host, u.href].includes(title)) return { ...page, sitename: site };
+					if (restrictedHosts.has(host) && (!title || /^(?:access denied|error|sign in|login|403|subscribe to continue|just a moment|please verify)\b/i.test(title))) {
+						page = null;
+					} else if (!originalSites.has(host)) return page;
+					if (page && title && ![site, host, u.href].includes(title)) return { ...page, sitename: site };
 				}
 			} catch (err) {
 				if (![401, 402, 403, 406].includes(err.statusCode) && err.name !== 'TimeoutError') throw err;
@@ -108,7 +123,7 @@ export function publicPlugins(general, request, card, valid, parsePage, cache) {
 			const slug = path.exec(u.pathname)?.[1];
 			const hint = slug?.replace(/[-_]+/g, ' ').slice(0, 110).trim();
 			const result = card(site, site + ' · ' + kind, hint ? '未获取到详情 · 链接路径：' + hint : '未获取到详情，请打开原链接查看', null, u);
-			result.icon = page?.icon || new URL('/favicon.ico', u).href;
+			result.icon = page?.icon || (restrictedHosts.has(host) ? null : new URL('/favicon.ico', u).href);
 			result.sensitive = page?.sensitive ?? false;
 			return result;
 		},

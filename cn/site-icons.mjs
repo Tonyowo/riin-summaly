@@ -3,6 +3,7 @@ import { isIP } from 'node:net';
 // The media proxy cannot load these sites' native favicons. Only use a
 // parent brand where ownership is known; never guess from a multi-tenant suffix.
 const iconDomains = new Map([
+	['www.nhk.or.jp', 'www.nhk.or.jp'],
 	['deathnote.tropicse.com', 'tropicse.com'],
 	['www.fathomentertainment.com', 'www.fathomentertainment.com'],
 	['www.peacocktv.com', 'www.peacocktv.com'],
@@ -30,7 +31,7 @@ export function withSiteIcon(summary) {
 	const native = summary.icon;
 	const domain = iconDomains.get(host);
 	const official = officialIcons.get(host);
-	const unavailable = ((domain || official) && native === page.origin + '/favicon.ico') ||
+	const unavailable = native?.startsWith('data:image/svg+xml;') || ((domain || official) && native === page.origin + '/favicon.ico') ||
 		(host === 'www.peacocktv.com' && native === 'https://www.peacocktv.com/static/toolkit/0.53.0/peacock/favicons/favicon.ico');
 	if (native && !unavailable) return summary;
 	if (official) return { ...summary, icon: official };

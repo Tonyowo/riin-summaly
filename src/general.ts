@@ -1,3 +1,4 @@
+import { newsDetails } from '@/utils/news-details.js';
 import { decode as decodeHtml } from 'html-entities';
 import * as cheerio from 'cheerio';
 import type { default as Summary, Player } from '@/summary.js';
@@ -376,11 +377,12 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 		return null;
 	}
 
+	const news = newsDetails($, url, title);
 	const film = filmDetails($, url);
-	title = clip(film?.title || decodeHtml(title), 100);
+	title = clip(news.title || film?.title || decodeHtml(title), 100);
 
 	const touchIcon = $('link[rel~="apple-touch-icon"]').attr('href');
-	const image = film?.image ?? articleImage($, url) ?? (touchIcon ? tryResolveUrl(touchIcon, url.href) : null);
+	const image = news.image !== undefined ? news.image : film?.image ?? articleImage($, url) ?? (touchIcon ? tryResolveUrl(touchIcon, url.href) : null);
 
 	const playerUrl =
 		(twitterCard !== 'summary_large_image' && $('meta[name="twitter:player"]').attr('content')) ||
@@ -402,7 +404,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 		'');
 
 	let description: string | null | undefined =
-		film?.description ||
+		news.description || film?.description ||
 		$('meta[property="og:description"]').attr('content') ||
 		$('meta[name="twitter:description"]').attr('content') ||
 		$('meta[property="twitter:description"]').attr('content') ||
@@ -416,7 +418,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 		description = null;
 	}
 
-	const siteName = decodeHtml(
+	const siteName = news.site ?? decodeHtml(
 		$('meta[property="og:site_name"]').attr('content') ||
 		$('meta[name="application-name"]').attr('content') ||
 		url.host,
@@ -479,7 +481,7 @@ export async function parseGeneral(_url: URL | string, res: Awaited<ReturnType<t
 	// 画像形式 (主に Windows .ico) を thumbnail に流用すると Misskey 等の preview UI で broken
 	// image になる。content-type / 拡張子の双方で判定し、表示不能形式は thumbnail から除外。
 	// icon フィールド自体には残す (サイトアイコン表示は ico 対応の経路もあるため互換性維持)。
-	const thumbnail = image ?? (icon != null && isThumbnailableIcon(icon) ? icon.href : null);
+	const thumbnail = news.image === null ? null : image ?? (icon != null && isThumbnailableIcon(icon) ? icon.href : null);
 
 	return {
 		title: title || null,

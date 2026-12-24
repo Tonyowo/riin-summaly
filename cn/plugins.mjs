@@ -1,3 +1,4 @@
+import { steamNews } from './steam-news.mjs';
 import { publicPlugins, publicPost } from './public-pages.mjs';
 import { decode } from 'html-entities';
 import { load } from 'cheerio';
@@ -254,6 +255,7 @@ export function createPlugins(general, fetchPage = request, cache) {
 			return shareCard(name, fallback, original);
 		},
 	}));
+	plugins.push(steamNews(general, fetchPage, valid));
 	plugins.push(...publicPlugins(general, fetchPage, card, valid, parsePage, cache));
 	plugins.push({
 		name: '新浪新闻',
