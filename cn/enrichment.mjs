@@ -20,6 +20,7 @@ export function source(u) {
 	switch (u.hostname) {
 		case 'embed.letterboxd.com': return 'https://letterboxd.com/' + u.pathname.split('/')[1] + '/rss/';
 		case 'www.reddit.com': return 'https://www.reddit.com/oembed?url=' + u.origin + u.pathname;
+		case 'www.kogyotsushin.com':
 		case 'www.heroaca.com':
 		case 'www.oscars.org':
 		case 'www.peacocktv.com':
@@ -38,6 +39,15 @@ export async function enrich(u, url, get, card, parsePage) {
 	if (location) return null;
 	let result;
 	switch (u.hostname) {
+		case 'www.kogyotsushin.com': {
+			const $ = load(body);
+			const entry = $('.m.topics').first();
+			entry.find('script,style').remove();
+			entry.find('br,p').after(' ');
+			result = card('興行通信社', $('#topics-title').first().text(), entry.text(), entry.find('.ph-R img').first().attr('src'), u);
+			if (result && /adult|mature|restricted|rta-5042/i.test($('meta[name="rating"]').attr('content'))) result.sensitive = true;
+			break;
+		}
 		case 'embed.letterboxd.com':
 			result = story(u, body, card);
 			break;

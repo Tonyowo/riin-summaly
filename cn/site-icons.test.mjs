@@ -36,3 +36,8 @@ test('Do not forward paths, tokens, private hosts, sensitive posts or non-previe
 		assert.equal(withSiteIcon(card), card);
 	}
 });
+
+test('use a proxy-compatible site icon for inline PDF emblems without disclosing the file path', () => {
+	const page = { url: 'https://docs.example.org/private/file.pdf?key=secret', icon: 'data:image/svg+xml;base64,AA==' };
+	assert.equal(withSiteIcon(page).icon, 'https://www.google.com/s2/favicons?domain=docs.example.org&sz=128');
+});

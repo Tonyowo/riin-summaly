@@ -321,3 +321,49 @@ test('public page fallback preserves real metadata and propagates unexpected fai
 		assert.equal(preview(other), undefined);
 	}
 });
+
+test('Steam matches the exact app and full announcement ID and cleans both image syntaxes', async () => {
+	const gid = '1234567890123456789';
+	const url = 'https://store.steampowered.com/news/app/123/view/' + gid + '?ref=private';
+	const base = { title: 'News hub', thumbnail: 'cover', player: { url: null } };
+	const item = { gid, appid: 123, title: 'Patch', contents: '[p]One[/p][img src="{STEAM_CLAN_IMAGE}/123/pic.png"][/img][b]Two[/b]' };
+	const feed = newsitems => fixture({ appnews: { appid: 123, newsitems } });
+	const wrong = [{ ...item, appid: 124 }, { ...item, gid: '1234567890123456788' }];
+	assert.equal(await preview(url, feed(wrong), () => base), base);
+	const article = await preview(url, async endpoint => {
+		assert.equal(endpoint, 'https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/?appid=123&count=15');
+		return feed([...wrong, item])();
+	}, () => base);
+	assert.equal(article.title, 'Patch');
+	assert.equal(article.description, 'One Two');
+	assert.equal(article.thumbnail, 'https://clan.fastly.steamstatic.com/images/123/pic.png');
+	assert.equal(article.player, base.player);
+	const external = { ...item, contents: '[img]https://unrelated.example/pic.jpg[/img]Hello' };
+	assert.equal((await preview(url, feed([external]), () => base)).thumbnail, 'cover');
+	const sensitive = { ...base, sensitive: true };
+	assert.equal(await preview(url, feed([item]), () => sensitive), sensitive);
+	assert.equal(await preview(url, async () => { throw Error('timeout'); }, () => base), base);
+});
+
+test('restricted articles keep source identity only and never conceal a removed URL', async () => {
+	const url = 'https://www.gematsu.com/2026/12/a-story';
+	const fail = statusCode => async () => { throw Object.assign(Error(), { statusCode }); };
+	const result = await preview(url, null, fail(403));
+	assert.equal(result.sitename, 'Gematsu');
+	assert.match(result.description, /^未获取到详情/);
+	assert.equal(result.thumbnail, null);
+	assert.equal(result.icon, null);
+	await assert.rejects(() => preview(url, null, fail(404)), { statusCode: 404 });
+	assert.equal(await preview('https://www.gematsu.com/', null), undefined);
+});
+
+test('box office detail uses only the original ranking article and omits tracking parameters', async () => {
+	const url = 'https://www.kogyotsushin.com/archives/topics/t8/202612/20261221153507.php';
+	const result = await preview(url + '?tracking=1', async endpoint => {
+		assert.equal(endpoint, url);
+		return { body: '<h2 id="topics-title">Ranking</h2><div class="m topics"><div class="ph-R"><img src="/cover.jpg"></div><p>1 A<br>2 B</p></div><p>Other</p>' };
+	});
+	assert.equal(result.title, 'Ranking');
+	assert.equal(result.description, '1 A 2 B');
+	assert.equal(result.thumbnail, 'https://www.kogyotsushin.com/cover.jpg');
+});
