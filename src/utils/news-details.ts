@@ -11,16 +11,20 @@ export function newsDetails($: CheerioAPI, url: URL, title: string): Details {
 		block.find('br,p,li').after(' ');
 		return block.text().replace(/\s+/g, ' ').trim() || undefined;
 	};
-	const photo = (selector: string, host = url.hostname) => {
-		const img = $(selector).first();
-		const src = img.attr('data-src') || img.attr('src');
+	const photoUrl = (src: string | undefined, host = url.hostname) => {
 		if (!src || src.startsWith('#')) return undefined;
 		try {
 			const u = new URL(src, url);
+			if (host === 'kyoranreijo-pr.com' && u.protocol === 'http:') u.protocol = 'https:';
 			if (u.protocol === 'https:' && u.hostname === host && !u.username && !u.password && !u.port &&
 				!/(?:spacer|pixel|blank|transparent)\./i.test(u.pathname)) return u.href;
 		} catch { /* Keep the original metadata. */ }
 		return undefined;
+	};
+	const photo = (selector: string, host = url.hostname) => {
+		const img = $(selector).first();
+		const src = img.attr('data-src') || img.attr('src');
+		return photoUrl(src, host);
 	};
 	const poster = (selector: string) => {
 		const src = $(selector).first().attr('src');
@@ -29,6 +33,65 @@ export function newsDetails($: CheerioAPI, url: URL, title: string): Details {
 	};
 	const path = url.pathname;
 	switch (url.hostname) {
+		case 'darkheresy.owlcat.games': {
+			const id = /^\/news\/[a-z-]+\/(\d+)\/?$/.exec(path)?.[1];
+			const raw = id && $('[data-page]').attr('data-page');
+			if (!raw) break;
+			try {
+				const page = JSON.parse(raw);
+				const item = page?.props?.newsItem;
+				if (page?.component !== 'news/Detail' || page.url !== path || item?.publish !== true ||
+					String(item.id) !== id || typeof item.title !== 'string') break;
+				const src = item.image_preview_large || item.image_preview;
+				return {
+					title: item.title.trim(),
+					description: typeof item.short_description === 'string' ? item.short_description.trim() : undefined,
+					image: typeof src === 'string' && src.startsWith(url.origin + '/storage/news/') ? photoUrl(src) : undefined,
+				};
+			} catch { /* Malformed page state: retain normal metadata. */ }
+			break;
+		}
+		case 'goteborgfilmfestival.se':
+			if (path === '/en/submissions/' && $('h1#submissions').length) return {
+				title: text('h1#submissions'), description: text('h1#submissions ~ p.inner-content-width:has(.font-bold)'),
+				image: photo('h1#submissions ~ figure img') ?? null,
+			};
+			break;
+		case 'mtr.wasabii.com.tw':
+			if (path === '/notice/noticeContent.aspx' && /^\d+$/.test(url.searchParams.get('K') ?? '')) return {
+				// The event CDN requires legacy TLS renegotiation. Prefer the working site icon.
+			title: text('#lblTitle'), description: text('#lblDetail'), image: photo('#lblDetail img') ?? null,
+			};
+			break;
+		case 'www.layton.jp':
+			if (/^\/jouki\/[a-z-]+\/patchnote\/ver_[\d_]+\/?$/.test(path)) return {
+				title: text('.detail .mainBox h2 .inTxt > span'), description: text('.detail .read p.txt'),
+				image: photo('.detail section img'),
+			};
+			break;
+		case 'ryuji-movie.cinemainfo.jp':
+			if (/^\/\d+\/?$/.test(path)) return {
+				title: text('.detail-box .ttl'), description: text('.detail-box .txt-area p'), image: photo('.detail-box .txt-area img'),
+			};
+			break;
+		case 'spice-and-wolf.com':
+			if (/^\/news\/detail_[\d_]+\.html$/.test(path)) return {
+				title: text('.newsArticle .newsTitle_title'), description: text('.newsArticleIn p'),
+				image: photo('.newsArticleIn img') ?? poster('.newsArticleIn iframe'),
+			};
+			break;
+		case 'highlandfilmgroup.com':
+			if (/^\/movies\/[\w-]+\/?$/.test(path)) return {
+				title: text('h1'), description: text('h1 ~ .text-justify p:not(.font-bold)'),
+				image: photo('.aspect-poster img[src*="/highland/posters/"]', 'cdn.i2ic.com'),
+			};
+			break;
+		case 'kyoranreijo-pr.com':
+			if (/^\/\d+\/?$/.test(path)) return {
+				title: text('.article-title .title'), description: text('.article-text p'),
+				image: photo('.article-text img') ?? poster('.article-text iframe'),
+			};
+			break;
 		case 'www.aniplex.co.jp':
 			if (/^\/(?:lineup\/[\w-]+\/)?news\/detail\/?$/.test(path)) {
 				const body = 'article.p-news-single .p-news-single__text';

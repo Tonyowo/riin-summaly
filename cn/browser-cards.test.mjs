@@ -55,3 +55,13 @@ test('queues once per URL, spaces requests, retries a rate limit and honors cach
 		vi.useRealTimers();
 	}
 });
+
+test('Nintendo Life news allows browser recovery on denial and preserves removed pages', async () => {
+	const { publicPlugins } = await import('./public-pages.mjs');
+	const news = new URL('https://www.nintendolife.com/news/2026/12/example');
+	const plugin = statusCode => publicPlugins(async () => { throw Object.assign(Error(), { statusCode }); },
+		null, (site, title, description) => ({ site, title, description }), () => true).find(p => p.test(news));
+	expect(plugin(403).test(new URL('https://www.nintendolife.com/news/'))).toBe(false);
+	expect(await plugin(403).summarize(news, {})).toMatchObject({ site: 'Nintendo Life', description: expect.stringMatching(/^未获取到/) });
+	await expect(plugin(404).summarize(news, {})).rejects.toMatchObject({ statusCode: 404 });
+});

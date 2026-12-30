@@ -37,6 +37,7 @@ export async function publicPost(id, get, card) {
 // These routes may deny automated reads. Keep a source-only card on access
 // restrictions, but let 404/410 propagate and never guess an article title.
 const restricted = [
+	['www.nintendolife.com', /^\/news\/\d{4}\/\d{2}\/[\w-]+\/?$/, 'Nintendo Life', '新闻'],
 	['www.paramountplus.com', /^\/movies\/video\/[\w-]+\/?$/, 'Paramount+', '视频'],
 	['press.oscars.org', /^\/news\/[\w-]+\/?$/, 'Academy Press Office', '新闻'],
 	['www.gamer.ne.jp', /^\/news\/\d+\/?$/, 'Gamer', '新闻'],
