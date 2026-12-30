@@ -15,7 +15,10 @@
 import './setup-version.js';
 
 import process from 'node:process';
-import { general } from '../src/general.js';
+import { browserCards } from '../cn/browser-cards.mjs';
+import { fetchBrowserRenderHead } from '../src/utils/browser-render-fallback.js';
+import { head } from '../src/utils/got.js';
+import { general, parseGeneral } from '../src/general.js';
 import { openCache } from '../cn/preview-cache.mjs';
 import { createPlugins } from '../cn/plugins.mjs';
 import { withSiteIcon } from '../cn/site-icons.mjs';
@@ -61,11 +64,13 @@ app.setErrorHandler((err, req, reply) => {
 });
 
 const previews = await openCache('data/public-previews.json');
-app.addHook('onClose', async () => previews.flush());
+const cards = browserCards(cfg.summaly.browserRender, await openCache('data/browser-cards.json'),
+	fetchBrowserRenderHead, parseGeneral, head, (info: object) => app.log.info(info, 'background browser card'));
+app.addHook('onClose', async () => Promise.all([previews.flush(), cards.close()]));
 cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general, undefined, previews)];
 app.addHook('preSerialization', async (req, reply, payload) => {
 	if (req.routeOptions.url !== '/' || reply.statusCode !== 200) return payload;
-	return withSiteIcon(previews.prefer(payload));
+	return cards.prefer(withSiteIcon(previews.prefer(payload)));
 });
 await app.register(Summaly, cfg.summaly);
 

@@ -75,6 +75,10 @@ const originalSites = new Set([
 	'www.fathomentertainment.com', 'www.fortnite.com',
 ]);
 
+export function publicCardPath(u) {
+	return links.some(([host, pattern]) => host === u.hostname && pattern.test(u.pathname));
+}
+
 export function publicPlugins(general, request, card, valid, parsePage, cache) {
 	return links.map(([host, path, site, kind]) => ({
 		name: site, skipRedirectResolution: true,

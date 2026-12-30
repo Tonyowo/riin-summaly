@@ -50,6 +50,7 @@ export async function openCache(file, now = Date.now, retryDelay = 1500) {
 	}
 
 	return {
+		store: (u, page) => remember(key(u), page),
 		async resolve(u, fetch, budget) {
 			const id = key(u);
 			const old = entries.get(id);
