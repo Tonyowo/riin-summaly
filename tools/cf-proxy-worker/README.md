@@ -15,13 +15,13 @@ phase12.1 [Plan](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) は **
 tools/cf-proxy-worker/
 ├── package.json     — wrangler / workers-types のみ。**summaly 本体の package.json には影響しない**
 ├── tsconfig.json    — Workers 専用 (lib: ES2022, types: workers-types)
-├── wrangler.toml    — Free プラン用設定 + ALLOWED_DOMAINS / MAX_BODY_BYTES env vars
-├── src/index.ts     — ~150 行: HMAC 検証 + URL allowlist + fetch 透過
+├── wrangler.toml    — Free プラン用設定 + MAX_BODY_BYTES / TIMESTAMP_WINDOW_MS env vars
+├── src/index.ts     — HMAC 検証 + HTTPS 限定手動リダイレクト追跡 + fetch 透過
 ├── sign.mjs         — curl テスト用の HMAC 署名生成スクリプト (Node std crypto)
 └── README.md        — 本ファイル
 ```
 
-`tools/` ディレクトリは summaly のルート `package.json` の `files: ["built", "LICENSE"]` 対象外なので、**npm publish には含まれない**（summaly を `npm install` する利用者は影響を受けない）。
+`tools/` ディレクトリは summaly のルート `package.json` の `files: ["built", "data", "LICENSE"]` 対象外なので、**npm publish には含まれない**（summaly を `npm install` する利用者は影響を受けない）。
 
 ## デプロイ手順 (オーナー実行)
 
@@ -61,47 +61,25 @@ npx wrangler deploy
 
 成功すると `https://summaly-proxy.<your-account>.workers.dev` のような URL が出る。これを以降の検証で使う。
 
-## Step 1.3 — GO/NO-GO 実験手順
+## デプロイ後の疎通確認
 
-**目標**: CF Workers 経由で Amazon URL が 200 + HTML を返すか確認する。
+1. 無認証のヘルスチェック:
+   ```bash
+   WORKER_URL="https://summaly-proxy.<your>.workers.dev"
+   curl -sS "${WORKER_URL}/health"
+   # → {"ok":true,"service":"summaly-proxy"}
+   ```
+2. 署名付きリクエストでの取得確認:
+   ```bash
+   export SHARED_SECRET="<wrangler secret put した値>"
+   node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL"
+   # 内容を目視確認した上で実行
+   node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL" | bash | head -c 2000
+   ```
+   > ⚠️ `| bash` で実行する前に、必ず生成された curl コマンドの内容を確認すること。
 
-### 検証コマンド
-
-```bash
-export SHARED_SECRET="<wrangler secret put した値>"
-
-# 1. 署名済み curl コマンドを生成（出力を確認）
-WORKER_URL="https://summaly-proxy.<your>.workers.dev"
-node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL"
-
-# 2. 内容を確認した上で実行
-node sign.mjs "https://www.amazon.co.jp/dp/B0C4LRBFX6" "$WORKER_URL" | bash | head -c 2000
-```
-
-> ⚠️ `| bash` で実行する前に、必ず生成された curl コマンドの内容を確認すること。`sign.mjs` は引数の URL 形式を検証しシェル危険文字を弾くが、防衛深度として目視確認を推奨する。
-
-### 結果別の判断
-
-| 結果 | 判断 |
-|---|---|
-| 200 + HTML（`<title>` や `<meta property="og:image">` を含む） | **GO** → Step 2 以降の summaly 側組み込みに進む |
-| 500 / 503 / Amazon の bot 検知ページが返る | **NO-GO** → 撤退、worker 削除 + knowhow に「CF Workers でも Amazon は通らない」を追記 |
-| 403 + `forbidden` のみ | Worker 内部のバリデーション失敗。`wrangler tail` でログ確認、HMAC やタイムスタンプを再確認 |
-| ネットワークエラー | デプロイ自体が失敗している。`wrangler deploy` のログを確認 |
-
-### NO-GO 時の撤退手順
-
-```bash
-npx wrangler delete
-cd ../../   # リポルートに戻る
-git rm -r tools/cf-proxy-worker/
-# docs/knowhow/outbound-ip-reputation.md に「CF Workers Free でも Amazon は通らなかった (実証 YYYY-MM-DD)」を追記
-# docs/plans/phase12.1-cf-workers-proxy-fallback.md に「撤退判定: <日付>」を明記
-```
-
-### GO 後の進捗 (履歴)
-
-phase12.1 GO 確定 (2026-05-05) 後、Step 2〜7 + followup #1〜#4 まですべて完了済み。詳細は [Plan](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) 参照。残るのは Step 5 (pino `proxyAttempted`/`proxySucceeded` フィールド) のみで、これは phase11.6 deferral と合流予定。
+- `403 + forbidden` のみ返る場合は `wrangler tail` でログを確認し、HMAC シークレットやタイムスタンプのズレを確認する。
+- 過去の GO/NO-GO 実験記録（phase12.1）は [docs/plans/phase12.1-cf-workers-proxy-fallback.md](../../docs/plans/phase12.1-cf-workers-proxy-fallback.md) を参照。
 
 ## 動作確認 (`wrangler dev` ローカル実行)
 
@@ -121,14 +99,14 @@ node sign.mjs "https://www.example.com/" "http://localhost:8787" | bash
 
 オープンプロキシ化を防ぐため、以下を多層で適用:
 
-1. **HTTPS 限定** — `target.protocol !== 'https:'` は 403
+1. **HTTPS 限定（リダイレクト各ホップ含む）** — `target.protocol !== 'https:'` は 403。リダイレクトは手動で最大 5 ホップまで追い、各ホップで `https:` を検証（なおプライベート IP 宛ての接続遮断は Cloudflare Workers ランタイム側が担保）
 2. **HMAC-SHA256 + 共有シークレット** — `target_url\ntimestamp` を署名。秘密鍵を知らないと有効リクエストを作れない
 3. **タイムスタンプ窓 ±5 分** — replay 攻撃の有効期間を 5 分に限定
-4. **ドメイン allowlist (Worker 側)** — `wrangler.toml` の `ALLOWED_DOMAINS` env var (Worker 環境変数で上書き可)
-5. **ドメイン allowlist (summaly 側)** — `[scraping.proxy].domains` で独立に持つ。Worker 側と summaly 側の **両方で許可されないと通らない**
-6. **受信ボディ上限** — `MAX_BODY_BYTES` (デフォルト 5 MiB)、巨大ファイル送り込み防止
-7. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
-8. **403 で詳細を返さない** — attacker に情報を与えない（理由は Worker のログに残るだけ）
+4. **受信ボディ上限** — `MAX_BODY_BYTES` (デフォルト 5 MiB)、巨大ファイル送り込み防止
+5. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
+6. **403 で詳細を返さない** — attacker に情報を与えない（理由は Worker のログに残るだけ）
+
+> 旧設計にあった Worker 側 `ALLOWED_DOMAINS` および summaly 側 `[scraping.proxy].domains` は hedged race 移行 (phase18.1) に伴い撤廃されました。シークレット漏洩時は `wrangler secret put SHARED_SECRET` でローテーションしてください。
 
 ## Free プランの上限
 
@@ -147,6 +125,14 @@ npx tsc --noEmit
 ```
 
 CI に組み込む場合は Step 2 (Worker 本実装) で別 GitHub Actions ジョブとして追加する想定。
+
+## ヘルスチェック (`GET /health`)
+
+summaly の起動時に proxy Worker の疎通と誤 URL 設定を早期検出するため、無認証の `GET /health` を提供しています。
+
+- 応答: `200 OK`, `content-type: application/json`, `cache-control: no-store`, ボディ `{"ok":true,"service":"summaly-proxy"}`
+- 安全性: 上流 `fetch` を行わず、秘密値・設定・バージョン・環境変数は一切返しません
+- 既存デプロイの更新: `/health` が無い旧 Worker を稼働させている場合は、最新コードで `npx wrangler deploy` を実行してください（未更新のままでも summaly 側は 404/403 を警告のみで継続起動します）
 
 ## 監視 / ログ
 

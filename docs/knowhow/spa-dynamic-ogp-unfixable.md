@@ -1,5 +1,15 @@
 # SPA + JavaScript 動的 OGP 注入は summaly では救援不可
 
+> **2026-12-20 更新: Cloudflare Browser Run で救援できるようになった（phase23.2）**: 既定では無効の `[scraping.browser_render]` を有効にすると、通常経路の結果が thin だったときだけ、Cloudflare Browser Run で描画した HTML からメタタグを抜き出す。実機計測では、ニトリ商品ページの og:title・og:description・og:image がすべて取れた（ブラウザ時間 2.4 秒）。下の「救援不可」は、この機能を使わない場合の整理として読む。
+>
+> 実機計測で分かった落とし穴:
+> - `waitForSelector` で og:title を待つと、OGP のないページでは timeout に 5000 を指定しても約 10.7 秒かかって 422（code 6002）になり、HTML が返らない。ニトリでは、待ち合わせを入れると og:image が `undefined` の途中の状態を拾った。`waitUntil: "domcontentloaded"` だけで足りた
+> - 描画後の `<head>` は 207〜390 KiB あり、og:title は先頭から約 125 KiB の位置にあった（前にインラインスクリプトが並ぶ）。`<head>` を一定サイズで切り詰めると取りこぼすので、タグだけを抜き出す
+> - Browser Run の通信は bot として識別される（`cf-brapi-*` ヘッダと Web Bot Auth の署名）。WAF で拒否しているサイトは救えない可能性がある
+> - Workers Logs は `invocation_logs = false` にしても `console.log` の各行に `$workers.event.request.url`・`$workers.event.request.search.*` を付けて保存する。ユーザーが投稿した対象 URL などの機密値をクエリに載せず、`POST` の JSON ボディで渡して生バイト列に HMAC 署名する（`GET` やクエリ付きは `403` で拒否する）
+> - 同じ理由で、リクエスト URL に何が入っているか分からない要求（クエリ付き・未知のパス）を拒否するときは、`console.log` を 1 行も出さない。拒否理由のログが、対象 URL 入りのリクエスト URL を記録させる
+
+
 > **2026-05-10 第 2 例: monotaro (モノタロウ) も fail mode J 確定**: phase18 hedge race
 > + pino ログ拡張 (commit 206e646 / f485d77) で各経路の error message を本番 journalctl
 > から取れるようになり、monotaro の各経路を確定:
@@ -252,3 +262,15 @@ node scripts/check-via-worker.mjs  # url を埋めて
 - phase12.5: curl_cffi (libcurl-impersonate) 統合
 - phase15.4: ニトリプラグイン (家庭用 IP では救援可、本番 Vultr では fail mode J で実用不能)
 - phase15.1: Playwright モード (要 residential 等価環境がなければ J も完全救援は難しい)
+
+## 課金のあるフォールバックの守り方（phase23.2 Followup #1〜#3）
+
+Browser Run のようにブラウザ時間で課金・枠消費される後段のフォールバックは、発火条件を広げた途端に「救えないホストに時間を使い続ける」形で費用が漏れる。本番 7 日の集計で、全経路失敗の上位（wsj・reuters・doi.org・melonbooks など）はほぼ救えず、救える見込みが高いのは thin 側（tver.jp・p-bandai.jp など）だった。
+
+- **失敗した描画の時間も数える**: Worker が 502 を返しても、ブラウザは時間を使っている。成功パスでしか使用量を足さないと、毎回失敗するホストほど上限が効かない。本文の `browser_ms` が読めなければ、要求の経過時間を下限の見積もりとして足す。描画していない 429・503 だけ除く
+- **救えないホストは学習で外す**: 手で保守する除外リストではなく、救えなかった回数に応じて 1 日 → 4 日 → 16 日 → 30 日と外す。回数は前の期限が切れたときだけ増やす（キューに並んだ同じホストの URL で 2 段進まないように）。SQLite に保存して再起動後も外す
+- **一時的な失敗の短い期限と段階的 TTL を同じフィールドに混ぜない**: 10 分の一時期限（メモリのみ）と 1 日〜30 日の段階的 TTL（SQLite 永続化）を 1 つの `expiresAt` に混ぜると、判定待ちの競合で段階的 TTL への昇格が捨てられたり、`clear` で 10 分期限が SQLite に漏れたりする。期限フィールドを分離し、二重カウント防止と永続化は段階的 TTL 側だけを見る（形式検証: `formal/browser-render-negative/`）
+- **一度きりの失敗では発火しない**: 全経路失敗のホストの 60% は 7 日で 1 回しか出ない。同じホストで 10 分以上あけた 2 回目から描画するだけで、描画するホストは 1 日約 140 → 約 21 に減った。1 回目の時刻は短い間隔の失敗で上書きしない（毎分失敗するホストがいつまでも 2 回目にならない）
+- **種別は許可リストで絞る**: network_error（DNS 失敗）はブラウザでもつながらずタイムアウトまで時間を使い切るだけ。rate_limited・origin_error も救えない。除外リストではなく許可リスト（bot_blocked・timeout・connection_dropped）にして、未知の種別を通さない
+- **予算を分ける**: 救える見込みの低い取得エラー側に 1 日の枠の一部（180 秒）だけを割り当て、thin 側の枠を食わせない
+- **課金のある経路を経路学習の champion にしない**: 学習で選ばれると、無料の経路を試さずにいきなり課金経路を叩く（home_relay を champion から外したのと同じ理由）

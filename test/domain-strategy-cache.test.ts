@@ -3,7 +3,7 @@
  */
 
 import { describe, expect, test, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
@@ -346,6 +346,14 @@ describe('DomainStrategyCache (永続化)', () => {
 		expect(e2.strategy).toBe('curl_cffi');
 	});
 
+	test.skipIf(process.platform === 'win32')('runtimePath のファイルと作成したディレクトリは実行ユーザーだけが読める権限で作る', () => {
+		const runtimePath = join(tmpDir, 'sub', 'runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath });
+		cache.recordSuccess('a.com', 'proxy');
+		expect(statSync(runtimePath).mode & 0o777).toBe(0o600);
+		expect(statSync(join(tmpDir, 'sub')).mode & 0o777).toBe(0o700);
+	});
+
 	test('bootstrap JSONL を起動時にロード', () => {
 		const bootstrapPath = join(tmpDir, 'bootstrap.jsonl');
 		const ts = Date.now();
@@ -471,6 +479,21 @@ describe('DomainStrategyCache (永続化)', () => {
 		expect(lines.length).toBe(1);
 	});
 
+	test('map.size >= compactionThreshold でも毎回 compaction ループに入らない', async () => {
+		const runtimePath = join(tmpDir, 'runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath, compactionThreshold: 3 });
+
+		// 4 つの異なる pathKey を登録 (map.size = 4 >= threshold 3) → 1 回 compact が走る
+		for (let i = 0; i < 4; i++) cache.recordSuccess(`site${i}.example.com`, 'proxy');
+		await new Promise(r => setImmediate(r));
+
+		// 直後の 1 回だけの更新では compaction されず、JSONL に 1 行追記された状態 (5 行) になる
+		cache.recordSuccess('site0.example.com', 'proxy');
+		await new Promise(r => setImmediate(r));
+		const afterOneAppend = readFileSync(runtimePath, 'utf8').split('\n').filter(l => l !== '');
+		expect(afterOneAppend.length).toBe(5);
+	});
+
 	test('runtime path の親ディレクトリが無くても作成される', () => {
 		const runtimePath = join(tmpDir, 'nested', 'sub', 'runtime.jsonl');
 		const cache = new DomainStrategyCache({ runtimePath });
@@ -483,6 +506,18 @@ describe('DomainStrategyCache (永続化)', () => {
 		cache.recordSuccess('a.com', 'proxy');
 		expect(cache.size).toBe(1);
 		// 永続化先が無いだけで in-memory には残る
+	});
+
+	test('home_relay を学習・永続化・再ロード・host レベル昇格できる', () => {
+		const runtimePath = join(tmpDir, 'home-relay-runtime.jsonl');
+		const cache = new DomainStrategyCache({ runtimePath });
+		cache.recordSuccess('nitori-net.jp/ec/a', 'home_relay');
+		cache.recordSuccess('nitori-net.jp/ec/b', 'home_relay');
+		cache.recordSuccess('nitori-net.jp/ec/c', 'home_relay');
+
+		const reloaded = new DomainStrategyCache({ runtimePath });
+		expect(reloaded.lookup('https://nitori-net.jp/ec/new-item')?.entry.strategy).toBe('home_relay');
+		expect(reloaded.lookup('https://nitori-net.jp/ec/new-item')?.hitKey).toBe('nitori-net.jp');
 	});
 });
 

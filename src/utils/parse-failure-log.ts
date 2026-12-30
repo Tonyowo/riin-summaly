@@ -160,19 +160,24 @@ export function categorizeError(
 	errorName?: string,
 	statusCode?: number,
 ): SummalyErrorCategory {
+	// hedged race の勝者確定後キャンセルは真の timeout ではないため、メッセージ内の "aborted" より先に除外
+	if (errorName === 'HedgeAbortedError') {
+		return 'unknown';
+	}
+
 	// 1. メッセージ内の高シグナルパターン（StatusError の statusCode より優先）
 	//    `Private IP rejected` / `Invalid IP` は内部で `StatusError(_, 400/500)` として投げられるので、
 	//    statusCode を先に見ると `bot_blocked` / `origin_error` と誤判定してしまう。意味重視で先にメッセージ判定する。
 	if (errorMessage != null) {
 		if (/Private IP rejected|Invalid IP/i.test(errorMessage)) return 'ssrf_blocked';
-		// `Rejected by type filter undefined` (= content-type ヘッダが欠落) は IP block 系の
-		// malformed response の典型 (Amazon が Vultr Tokyo IP に対して 200 + 空 content-type を返す等)。
-		// 真の非 HTML (`Rejected by type filter application/pdf`) と区別して `bot_blocked` に振り分け、
-		// proxy fallback で救援できる経路に乗せる。
-		if (/Rejected by type filter undefined/i.test(errorMessage)) return 'bot_blocked';
+		// `Rejected by type filter undefined` や `proxy`/`curl_cffi`/`home_relay` 経由の空 content-type
+		// (`Rejected by type filter  (via ...)`) は IP block 系の malformed response の典型。
+		// 真の非 HTML (`Rejected by type filter application/pdf`) と区別して `bot_blocked` に振り分ける。
+		if (/Rejected by type filter(?:\s+undefined)?(?:\s+\(via [^)]+\))?\s*$/i.test(errorMessage)) return 'bot_blocked';
 		if (/Rejected by type filter/i.test(errorMessage)) return 'unsupported_type';
 		if (/maxSize exceeded/i.test(errorMessage)) return 'content_too_large';
-		if (/timeout|timed out|aborted/i.test(errorMessage)) return 'timeout';
+		// curl の 28 は、全体の時間切れ (`Operation timed out`) と低速打ち切り (`Operation too slow`) の 2 つの文を出す
+		if (/timeout|timed out|aborted|Operation too slow|curl: \(28\)/i.test(errorMessage)) return 'timeout';
 		// 証明書検証失敗は connection_dropped (EPROTO 等) より先に判定する。
 		// 「SSL routines ... certificate verify failed」のように両方にマッチしうるメッセージは
 		// 証明書問題 (= どの経路でも救えない決定的失敗) 側に寄せたい。

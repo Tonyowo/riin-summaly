@@ -16,7 +16,7 @@ npm install @misskey-dev/summaly
 ----------------------------------------------------------------
 
 ```javascript
-import { summaly } from 'summaly';
+import { summaly } from '@misskey-dev/summaly';
 
 const summary = await summaly('https://www.youtube.com/watch?v=NMIEAhH_fTU');
 console.log(summary);
@@ -43,26 +43,26 @@ console.log(summary);
 }
 ```
 
-複数画像を返すサイト（twitter プラグイン等）の出力例:
+複数画像を返すサイト（nitori プラグイン等）の出力例:
 
 ```json
 {
-  "title": "photog on X",
-  "thumbnail": "https://pbs.twimg.com/media/img1.jpg",
+  "title": "Example product",
+  "thumbnail": "https://store.example.com/images/img1.jpg",
   "medias": [
-    "https://pbs.twimg.com/media/img1.jpg",
-    "https://pbs.twimg.com/media/img2.jpg",
-    "https://pbs.twimg.com/media/img3.jpg"
+    "https://store.example.com/images/img1.jpg",
+    "https://store.example.com/images/img2.jpg",
+    "https://store.example.com/images/img3.jpg"
   ],
   "player": {
-    "url": "https://platform.twitter.com/embed/Tweet.html?id=...",
-    "width": 550,
-    "height": 600,
-    "allow": ["autoplay", "clipboard-write", "encrypted-media", "picture-in-picture", "web-share", "fullscreen"]
+    "url": null,
+    "width": null,
+    "height": null,
+    "allow": []
   },
-  "sitename": "X",
+  "sitename": "Example Store",
   "sensitive": false,
-  "url": "https://x.com/photog/status/..."
+  "url": "https://store.example.com/products/..."
 }
 ```
 
@@ -78,24 +78,26 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 | **lang** | *string* | リクエストの `Accept-Language` | `null` |
 | **followRedirects** | *boolean* | `summaly()` の **初期 HEAD/GET でリダイレクト解決をするか**。`KNOWN_SHORT_HOSTS` のホストは false でも HEAD/GET 解決される。本フラグは scrape 本体の HTTP リダイレクト follow には影響しない（後者は常に有効、`maxRedirects: 5` + プライベート IP ガードで抑制） | `true` |
 | **plugins** | *SummalyPlugin[]* | カスタムプラグイン（組み込みより後ろに連結。詳細は [Plugins.md](Plugins.md)） | `null` |
-| **userAgent** | *string* | リクエストの `User-Agent` | `SummalyBot/[version]` |
+| **userAgent** | *string* | リクエストの `User-Agent` | `Mozilla/5.0 (compatible; SummalyBot/[version]; +https://github.com/fruitriin/riin-summaly)` |
 | **responseTimeout** | *number* | フェーズ単位のタイムアウト（DNS解決・接続・レスポンス各々）ミリ秒 | `20000` |
 | **operationTimeout** | *number* | リクエスト全体のタイムアウト ミリ秒 | `60000` |
 | **contentLengthLimit** | *number* | レスポンスサイズ上限（content-length ヘッダ + ストリーミング両方で検査） | `10485760` (10 MiB) |
 | **contentLengthRequired** | *boolean* | true なら content-length 未返却サーバをエラー扱い | `false` |
 | **agent** | *Got.Agents* | カスタム HTTP エージェント（プロキシ用途。設定するとプライベート IP 拒否は無効化される） | `null` |
 | **allowedPlugins** | *string[]* | 利用許可するプラグイン名の配列。`undefined` で全有効、`[]` で組み込み全 disable | `undefined` |
-| **useRange** | *boolean* | `Range: bytes=0-N-1` で先頭領域のみ取得して帯域節約（サーバ未対応時は通常 GET と同等にフォールバック） | `false` |
+| **useRange** | *boolean* | `Range: bytes=0-N-1` で先頭領域のみ取得して帯域節約（サーバ未対応時は通常 GET と同等にフォールバック）。明示 `false` で off | `true` |
 | **enablePdf** | *boolean* | PDF レスポンスのタイトル取得を有効化（5 層のハング対策付き）。`false` を明示すると環境変数 `SUMMALY_ENABLE_PDF=true` を上書きする | `undefined` |
-| **fallbackUserAgent** | *string* | Bot block 検出時に UA を差し替えて 1 回だけ再試行する (phase11.9)。`undefined` または空文字列ならリトライ無効。`SummalyBot` 文字列を WAF が弾くサイトを `facebookexternalhit/1.1` 等で救援する用途 | `undefined` |
-| **fallbackRetryCategories** | *SummalyErrorCategory[]* | `fallbackUserAgent` が発火するカテゴリ。デフォルトは `['bot_blocked', 'connection_dropped']` | `undefined` (= デフォルト) |
-| **proxyFallback** | *ProxyFallbackConfig* | Cloudflare Workers proxy 経由の救援 (phase12.1)。UA fallback でも救えない IP レピュテーション層の遮断 (Vultr Tokyo IP からの amazon.co.jp 等) に対し、CF Workers 経由でリトライ。`{ enabled, url, secret, categories, domains, timeoutMs }`。Fastify モードでは `[scraping.proxy]` から自動注入。**phase16.3**: `categories` はコード側 default 固定 (`['origin_error', 'bot_blocked']`)、`domains` は bootstrap.jsonl から自動導出 (TOML キーは廃止 — [DEPRECATED.md](../DEPRECATED.md#scrapingproxycategories--domains--scrapingcurl_cfficategories--domains--scrapingfallbackcategories-phase163-で削除) 参照) | `undefined` |
-| **curlCffiFallback** | *CurlCffiFallbackConfig* | curl_cffi (libcurl-impersonate) 経由の救援 (phase12.5)。proxy fallback でも救えない **TLS layer bot block** (yodobashi 級の HTTP/2 INTERNAL_ERROR / 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI を spawn して Chrome / Firefox / Safari の TLS フィンガープリント (JA3) を偽装してリトライ。`{ enabled, uvPath, projectDir, impersonate, categories, domains, timeoutMs }`。Fastify モードでは `[scraping.curl_cffi]` から自動注入。**phase16.3**: `categories` / `domains` は同上のコード側固定 + bootstrap 自動導出。production server には別途 `uv` をインストール + `cd tools/curl-cffi-fetcher && uv sync` 必須 | `undefined` |
-| **domainStrategyCache** | *DomainStrategyCacheOptions* | 経路学習キャッシュ設定 (phase14)。host + path prefix 1〜2 段ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi`) を学習・JSONL 永続化し、次回以降のリクエストで第一選択肢として使う。`{ enabled, bootstrapPath?, runtimePath?, maxEntries?, consecutiveFailureThreshold?, compactionThreshold? }`。Fastify モードでは `[scraping.strategy_cache]` を書くだけで自動インスタンス化される。`scpaping()` に統合済 — cache hit fast path で cascade スキップ、cache miss は cascade tracking で自動学習、Summary 層で thin 判定して N 連続失敗で entry 破棄。bootstrap JSONL (`data/domain-strategy-bootstrap.jsonl`) を npm パッケージに同梱しており、yodobashi / sqex / amazon.co.jp /dp 等の経路は新規環境でも初日から最適化される。**host レベル昇格 (phase20.4)**: pathKey が個別 ID を含む短縮 URL 型サイト (redd.it 等) では、異なる pathKey で同じ非 default 経路が 3 回成功した時点で host レベルエントリに自動昇格し、以降の未知リンクも cache hit fast path に乗る。プラグインから旧 `forceCurlCffiFallback` / `forceProxyFallback` フラグへの移行は [DEPRECATED.md](../DEPRECATED.md#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) を参照 | `undefined` |
-| **hedgedThresholdMs** | *number* | Hedged race の champion 単独猶予期間 ms (phase18)。champion がこの時間内に valid を返さなければ challenger (残り全 strategy) を並列発火。0 で即時並列発火 (debug 用) | `5000` |
-| **hedgeSuppressTtlMs** | *number* | hedge 負の学習の抑制 TTL ms (phase20.3)。全経路失敗した host はこの期間 challenger 並列発火を抑制し champion のみ発火する (rate limit サイトへの多重リクエスト防止)。champion 成功で即解除 | `3600000` (1h) |
-| **embedBaseUrl** | *string* | Fastify モード専用。`/embed?url=...` を経由したプレイヤー iframe 用 HTML を返す自身の公開 URL ベース (phase13.1)。設定すると、対応プラグイン (`syosetu` / `kakuyomu`) が Summary の `player.url` を `<embedBaseUrl>/embed?url=<encoded>` で組み立てる。`[server].publicUrl` から自動投入。library mode では参照されない | `undefined` |
-| **embedConfig** | *{ enabled, allowedPlugins, frameAncestors }* | Fastify モード専用。`/embed` エンドポイントの有効化 + プラグイン allowlist + CSP `frame-ancestors` (phase13.1)。`[embed]` TOML から自動投入。`enabled = false` で `/embed` が 404 を返し player.url も生成しない (完全無効化、fail-close)。詳細は `docs/SETUP.md` の `[embed]` 節参照 | `undefined` |
+| **fallbackUserAgent** | *string* | hedged race の `fallback_ua` 経路で使う UA。`undefined` または空文字列なら `fallback_ua` 経路は無効。`SummalyBot` 文字列を WAF が弾くサイトを `facebookexternalhit/1.1` 等で救援する用途 | `undefined` |
+| **fallbackRetryCategories** | *SummalyErrorCategory[]* | 旧カスケード時代の後方互換フィールド（hedged race ではすべてのリトライ可能エラーで並列発火するため機能上は不使用） | `undefined` |
+| **proxyFallback** | *ProxyFallbackConfig* | Cloudflare Workers proxy 経由の救援経路。`{ enabled, url, secret, timeoutMs, startupCheck? }`。Fastify モードでは `[scraping.proxy]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する | `undefined` |
+| **curlCffiFallback** | *CurlCffiFallbackConfig* | curl_cffi (libcurl-impersonate) 経由の TLS フィンガープリント偽装経路。`{ enabled, uvPath, projectDir, impersonate, timeoutMs, daemonUrl?, socketPath?, daemonSecret? }`。Fastify モードでは `[scraping.curl_cffi]` から自動注入され、hedged race の challenger として全 `https:` URL に並列発火する（SSRF 防御は Python 側 `assert_public_ip` + `CURLOPT_RESOLVE`）。production server には `uv` + `cd tools/curl-cffi-fetcher && uv sync` 必須 | `undefined` |
+| **homeRelay** | *HomeRelayConfig* | 自宅回線上の `fetch-daemon --home-relay` を経由するオプトイン経路。`{ enabled, url, secret, timeoutMs, impersonate?, onlyOnFallback? }`。Fastify モードでは `[scraping.home_relay]` から自動注入され、既定（`onlyOnFallback: true`）では他経路全滅時のみ Stage 2 で発火する。`https:` または Tailscale（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可 | `undefined` |
+| **browserRender** | *BrowserRenderConfig* | Cloudflare Browser Run Worker 経由の後段フォールバック（オプトイン）。`{ enabled, url, secret, timeoutMs, dailyBrowserSeconds, fetchErrorDailyBrowserSeconds? }`。Fastify モードでは `[scraping.browser_render]` から自動注入され、薄口 (`isThinSummary`) または条件を満たす取得エラー時のみ発火する | `undefined` |
+| **domainStrategyCache** | *DomainStrategyCacheOptions* | 経路学習キャッシュ設定。host + path prefix 1〜2 段ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) を学習・JSONL 永続化し、次回以降のリクエストで champion（第一候補）として使う。`{ enabled, bootstrapPath?, runtimePath?, maxEntries?, consecutiveFailureThreshold?, compactionThreshold? }`。Fastify モードでは `[scraping.strategy_cache]` から自動インスタンス化され、npm 同梱の `data/domain-strategy-bootstrap.jsonl` が自動ロードされる。異なる pathKey で同じ非 default 経路が 3 回成功すると host レベルエントリへ自動昇格する | `undefined` |
+| **hedgedThresholdMs** | *number* | Hedged race の champion 単独猶予期間 ms。champion がこの時間内に valid を返さなければ challenger (残り全 strategy) を並列発火。0 で即時並列発火 (debug 用) | `5000` |
+| **hedgeSuppressTtlMs** | *number* | hedge 負の学習の抑制 TTL ms。全経路失敗した host はこの期間 challenger 並列発火を抑制し champion のみ発火する (rate limit サイトへの多重リクエスト防止)。champion 成功で即解除 | `3600000` (1h) |
+| **embedBaseUrl** | *string* | Fastify モード専用。`/embed?url=...` を経由したプレイヤー iframe 用 HTML を返す自身の公開 URL ベース。設定すると `renderEmbed` 実装プラグイン（`syosetu` / `kakuyomu` / `google-drive` / `dmm` / `dlsite` / `iwara` / `komiflo` / `nijie`）が Summary の `player.url` を `<embedBaseUrl>/embed?url=<encoded>` で組み立てる。`[embed].publicUrl` から自動投入 | `undefined` |
+| **embedConfig** | *{ enabled, allowedPlugins, frameAncestors }* | Fastify モード専用。`/embed` エンドポイントの有効化 + CSP `frame-ancestors`。`[embed]` TOML から自動投入され、`allowedPlugins` は Fastify 起動時に `renderEmbed` 実装プラグイン × `[plugins].allowed` から自動構成される（TOML の `[embed].allowedPlugins` は廃止済み） | `undefined` |
 
 ### 環境変数
 
@@ -104,6 +106,10 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 | `SUMMALY_ALLOW_PRIVATE_IP=true` | プライベート IP 宛のリクエストを許可（テスト用） |
 | `SUMMALY_FAMILY=4` / `=6` | IP family を強制 |
 | `SUMMALY_ENABLE_PDF=true` | `enablePdf` 未指定時のフォールバック |
+| `SUMMALY_PROXY_SECRET` | `[scraping.proxy].secret` より優先される HMAC シークレット |
+| `SUMMALY_CURL_CFFI_SECRET` | `[scraping.curl_cffi].daemonSecret` より優先される v2 HMAC シークレット |
+| `SUMMALY_HOME_RELAY_SECRET` | `[scraping.home_relay].secret` より優先される v2 HMAC シークレット |
+| `SUMMALY_BROWSER_RENDER_SECRET` | `[scraping.browser_render].secret` より優先される HMAC シークレット |
 
 ### Fastify モード専用オプション
 
@@ -113,6 +119,7 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 |:--|:--|
 | `cacheMaxAge` / `cacheErrorMaxAge` | レスポンスの `Cache-Control` ヘッダ |
 | `inMemoryCache` / `inMemoryCacheMaxEntries` | プロセス内 LRU キャッシュ |
+| `sqliteCachePath` / `sqliteCacheMaxEntries` | `node:sqlite` によるオプトイン L2 永続キャッシュ（Node.js 22.5+、`inMemoryCache: true` 併用推奨） |
 | `inFlightDedup` | 同一 URL の並列リクエストを 1 本化 |
 | `parseFailureLog` / `parseFailureLogMaxGroups` / `parseFailureLogSamplesPerGroup` / `parseFailureLogJsonlPath` / `parseFailureLogJsonlMaxBytes` | パース失敗ドメインのログ集約 + JSONL 永続化 |
 | `parseFailureLogBlockedJsonlPath` / `parseFailureLogBlockedJsonlMaxBytes` | 迂回候補ログ JSONL (phase11.6)。4xx/5xx・timeout・SSRF block 等の「フィルタ対象」失敗を別ファイルに集約。「公開 HTML はブロックだが別 API で同等情報が取れる」パターン発見用 |
@@ -129,8 +136,8 @@ opts (`SummalyOptions`) — ライブラリ利用時に効くオプション
 | **title** | *string* \| *null* | ページのタイトル |
 | **icon** | *string* \| *null* | ページのアイコン URL |
 | **description** | *string* \| *null* | ページの説明 |
-| **thumbnail** | *string* \| *null* | ページのサムネイル URL。汎用パスでは og:image / twitter:image / image_src / apple-touch-icon の順で探し、いずれも無い場合は HEAD 検証済みの favicon を採用する (phase11.7)。`thumbnail === icon` のとき favicon フォールバックが発動した状態 |
-| **sitename** | *string* \| *null* | サイト名 |
+| **thumbnail** | *string* \| *null* | ページのサムネイル URL。汎用パスでは `og:image` → `twitter:image` → `image_src` → JSON-LD (`thumbnailUrl` / `image`) → `apple-touch-icon` の順で探し、いずれも無い場合は HEAD 検証済みの favicon を採用する。`thumbnail === icon` のとき favicon フォールバックが発動した状態 |
+| **sitename** | *string* \| *null* | サイト名。汎用パスでは `og:site_name` → `application-name` → JSON-LD (`publisher.name` / `isPartOf.name`) → ホスト名の順 |
 | **player** | *Player* | 埋め込みプレーヤー情報 |
 | **sensitive** | *boolean* | 成人向け等、機微なコンテンツの可能性 |
 | **activityPub** | *string* \| *null* | ページの ActivityPub 表現の URL |
@@ -159,7 +166,7 @@ Fastify プラグインとして
 `fastify.register` でも利用できます（`GET /` を受ける）:
 
 ```javascript
-import Summaly from 'summaly';
+import Summaly from '@misskey-dev/summaly';
 await fastify.register(Summaly, {
   // 上記 SummalyOptions に加えて Fastify モード専用オプションを指定可能
   inMemoryCache: true,
@@ -208,7 +215,7 @@ await fastify.register(Summaly, {
 `setAgent()` で global agent を差し込めます（プロキシ経由で外向き通信したい場合）:
 
 ```javascript
-import { setAgent } from 'summaly';
+import { setAgent } from '@misskey-dev/summaly';
 import { HttpsProxyAgent } from 'https-proxy-agent';
 
 setAgent({

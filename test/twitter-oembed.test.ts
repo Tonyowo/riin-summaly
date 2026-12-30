@@ -3,7 +3,7 @@ import { fromOEmbed, summarize } from '@/plugins/twitter.js';
 import { StatusError } from '@/utils/status-error.js';
 import { getJson, getResponse } from '@/utils/got.js';
 
-vi.mock('@/utils/got.js', () => ({ getJson: vi.fn(), getResponse: vi.fn() }));
+vi.mock('@/utils/got.js', () => ({ getJson: vi.fn(), getResponse: vi.fn(), scpaping: vi.fn(async () => { throw new StatusError('Forbidden', 403); }) }));
 
 const post = {
 	author_name: 'Author',

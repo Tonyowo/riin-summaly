@@ -1,25 +1,27 @@
 /**
  * X (旧 Twitter) プラグイン。
  *
- * `(twitter|x).com/<user>/status/<id>` 形式の URL について、
- * `cdn.syndication.twimg.com/tweet-result` から JSON を取得して description / thumbnail /
- * sitename / sensitive / medias[] を組み立てる。
+ * X は `SummalyBot` UA には OGP を返さないが、`Twitterbot/1.0` UA には返す。
+ * UA を固定して `(twitter|x).com/<user>/status/<id>` を取得し、OGP を読む。
  *
- * **player は null** で返す: Misskey 側に「ポストを展開する」機能があり、別途 X widget の
- * 展開導線を持っているため、summaly 側で iframe player を返すと重複表示になる。mei23 オリジナル
- * の挙動と同じ。
+ * **センシティブな投稿**: X が `<meta name="rating" content="adult">` を付け、画像をアバターに差し替えて返す。
+ * `parseGeneral` がこの meta を見て `sensitive: true` にする。
  *
- * **メンテナンス上の警告**:
- * - `cdn.syndication.twimg.com` は X の内部 CDN（公開 API ではない）であり、token 算出ロジックも
- *   公式 widget の挙動を逆算した黒魔術。X 側仕様変更で **いつでも壊れうる** 前提で運用する。
- * - 元実装: mei23 fork ([worktrees/mei-summaly/src/plugins/twitter.ts](../../worktrees/mei-summaly/src/plugins/twitter.ts))
+ * **player は null** で返す: Misskey 側に「ポストを展開する」機能があり、iframe player を返すと
+ * 重複表示になるため。
+ *
+ * **oEmbed のリンクは消してから parseGeneral に渡す**: X の HTML には `publish.x.com/oembed` への
+ * `<link type="application/json+oembed">` があり、そのままだと `parseGeneral` がプレビューのたびに取得する。
+ * X の oEmbed は iframe ではなく blockquote + script を返すので player にならず、player は上で null にもするため、
+ * 取得しても結果を使わない。
  */
 
 import { load } from 'cheerio';
 import { StatusError } from '@/utils/status-error.js';
 import type Summary from '@/summary.js';
-import type { GeneralScrapingOptions } from '@/general.js';
-import { getJson, getResponse } from '@/utils/got.js';
+import { parseGeneral, type GeneralScrapingOptions } from '@/general.js';
+import { getJson, getResponse, scpaping } from '@/utils/got.js';
+import { TWITTER_BOT_UA } from '@/utils/user-agents.js';
 
 export const name = 'twitter';
 
@@ -201,32 +203,71 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 	const m = STATUS_RE.exec(url.pathname);
 	if (!m) return null;
 	const id = m[1];
-	const token = calcToken(id);
-	const cdnUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${id}&token=${token}&lang=en`;
-	// referer は公式 widget 経由の体裁（X 側 anti-abuse の通過率を上げる）
 	const start = Date.now();
 	const budget = opts?.operationTimeout ?? 4500;
+	let official: Summary | null = null;
 	try {
-		const json = await getJson(cdnUrl, 'https://platform.twitter.com/embed/index.html', opts);
-		const result = buildSummary(id, json);
-		if (result?.description || result?.thumbnail || result?.sensitive) return result;
+		const res = await scpaping(url.href, { ...opts, pinnedUserAgent: TWITTER_BOT_UA });
+		res.$('link[type="application/json+oembed"]').remove();
+		const page = await parseGeneral(url, res, opts);
+		if (page && (page.sensitive || page.description || imageUrl(page.thumbnail))) {
+			official = { ...page, icon: ICON_URL, sitename: 'X', player: { url: null, width: null, height: null, allow: [] } };
+			if (page.sensitive) return official;
+			const cover = imageUrl(page.thumbnail);
+			if (cover) {
+				official.medias = [cover];
+				if (!cover.startsWith('https://pbs.twimg.com/media/')) return official;
+			} else if (page.thumbnail === `https://jf.x.com/images/media-preview/${id}`) {
+				official.medias = [page.thumbnail];
+				return official;
+			} else {
+				official.thumbnail = null;
+			}
+		}
 	} catch (error) {
 		if (!(error instanceof StatusError) || error.statusCode !== 403) throw error;
 	}
 
+	const time = start + budget - Date.now();
+	if (time < 250) return official;
+	if (!official?.thumbnail) {
+		const cdnUrl = `https://cdn.syndication.twimg.com/tweet-result?id=${id}&token=${calcToken(id)}&lang=en`;
+		try {
+			const json = await getJson(cdnUrl, 'https://platform.twitter.com/embed/index.html', { ...opts, operationTimeout: Math.min(time, 1200) });
+			const result = buildSummary(id, json);
+			if (result?.description || result?.thumbnail || result?.sensitive) return result;
+		} catch (error) {
+			if (!(error instanceof StatusError) || error.statusCode !== 403) {
+				if (official) return official;
+				throw error;
+			}
+		}
+	}
+
 	const remaining = budget - (Date.now() - start);
 	const handle = url.pathname.split('/')[1];
-	if (remaining < 250 || !/^\w{1,15}$/.test(handle)) return null;
+	if (remaining < 250 || !/^\w{1,15}$/.test(handle)) return official;
 	const params = new URLSearchParams({
 		url: `https://x.com/${handle}/status/${id}`,
 		omit_script: 'true', dnt: 'true',
 	});
 	const data = await getJson(`https://publish.twitter.com/oembed?${params.toString()}`, undefined, {
 		...opts, operationTimeout: remaining,
+	}).catch((error: unknown) => {
+		if (official) return null;
+		throw error;
 	});
 	const base = fromOEmbed(id, data);
 	const embed = record(data);
-	if (!base || embed?.possibly_sensitive === true || embed?.sensitive === true ||
-		!matchesPost(embed?.url, handle, id) || !/(?:pic\.twitter\.com|https:\/\/t\.co)\//i.test(base.description ?? '')) return base;
-	return withPostMedia(base, handle, id, start + budget);
+	if (!base) return official;
+	if (embed?.possibly_sensitive === true || embed?.sensitive === true) return base;
+	if (!matchesPost(embed?.url, handle, id) || !/(?:pic\.twitter\.com|https:\/\/t\.co)\//i.test(base.description ?? '')) return official ?? base;
+	const enriched = await withPostMedia(base, handle, id, start + budget);
+	if (!official?.thumbnail) return enriched;
+	// Keep the original OGP cover. Only expand an album with the same first photo.
+	const key = (src: string) => new URL(src).pathname.replace(/\.(?:jpe?g|png|webp)$/i, '');
+	if (enriched.medias && enriched.medias.length > 1 && key(enriched.medias[0]) === key(official.thumbnail)) {
+		official.medias = [official.thumbnail, ...enriched.medias.slice(1)];
+	}
+	return official;
 }

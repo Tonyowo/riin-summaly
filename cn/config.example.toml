@@ -38,6 +38,7 @@ operationTimeout = 4500
 [summaly.cache]
 inMemory = true
 inMemoryMaxEntries = 500
+# sqlitePath = "data/previews.sqlite"
 maxAge = 3600
 errorMaxAge = 60
 inFlightDedup = true
@@ -127,6 +128,7 @@ allowed = [
   "wikipedia",
   "branchio-deeplinks",
   "youtube",
+  "vimeo", "flickr", "speakerdeck", "soundcloud",
   "spotify",
   "twitter",
   "npmjs",

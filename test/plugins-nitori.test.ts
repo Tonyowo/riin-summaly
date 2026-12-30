@@ -6,9 +6,18 @@
  * dev サーバ手動確認 / 本番運用ログに委ねる。
  */
 
+import https from 'node:https';
+import tls from 'node:tls';
+import { execFileSync } from 'node:child_process';
+import { createHash, createHmac } from 'node:crypto';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import type { AddressInfo } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { describe, expect, test } from 'vitest';
 import { StatusError } from '@/utils/status-error.js';
 import type { CurlCffiFallbackConfig } from '@/utils/curl-cffi-fetch.js';
+import type { HomeRelayConfig } from '@/utils/home-relay.js';
 import {
 	test as nitoriTest,
 	extractSku,
@@ -230,5 +239,92 @@ describe('summarize() の curl_cffi 設定検証 (silent fail を避ける)', ()
 		// 念のため: extractSku 失敗 = 早期 return null。curl_cffi config が無くても throw しない
 		const nonProductUrl = new URL('https://www.nitori-net.jp/ec/category/sofa/');
 		await expect(summarize(nonProductUrl, {})).resolves.toBeNull();
+	});
+
+	test('homeRelay 有効時は curlCffiFallback 無しでも取得でき、両方有効なら homeRelay を優先する', async () => {
+		const secret = 'nitori-home-secret';
+		const dir = mkdtempSync(join(tmpdir(), 'nitori-tls-'));
+		const keyPath = join(dir, 'key.pem');
+		const certPath = join(dir, 'cert.pem');
+		execFileSync(
+			'openssl',
+			[
+				'req', '-x509', '-newkey', 'rsa:2048',
+				'-keyout', keyPath, '-out', certPath,
+				'-days', '1', '-nodes',
+				'-subj', '/CN=127.0.0.1',
+				'-addext', 'subjectAltName=IP:127.0.0.1',
+			],
+			{ stdio: 'ignore' },
+		);
+		const key = readFileSync(keyPath);
+		const cert = readFileSync(certPath, 'utf8');
+		rmSync(dir, { recursive: true, force: true });
+
+		const origCas = tls.getCACertificates('default');
+		tls.setDefaultCACertificates([...origCas, cert]);
+
+		let hits = 0;
+		const server = https.createServer({ key, cert }, (req, res) => {
+			const chunks: Buffer[] = [];
+			req.on('data', (c: Buffer) => chunks.push(c));
+			req.on('end', () => {
+				hits++;
+				const raw = Buffer.concat(chunks).toString('utf8');
+				const ts = String(req.headers['x-summaly-ts'] ?? '');
+				const nonce = String(req.headers['x-summaly-nonce'] ?? '');
+				const sig = String(req.headers['x-summaly-sig'] ?? '');
+				const bodyHash = createHash('sha256').update(raw, 'utf8').digest('hex');
+				const expected = createHmac('sha256', secret)
+					.update(`POST\n/fetch\n${ts}\n${nonce}\n${bodyHash}`, 'utf8')
+					.digest('hex');
+				if (sig !== expected) {
+					res.writeHead(403).end('{}');
+					return;
+				}
+				res.writeHead(200, { 'content-type': 'application/json' });
+				res.end(JSON.stringify({
+					status: 200,
+					final_url: 'https://www.nitori-net.jp/occ/v2/nitorinet/nitori/products/2116100013272s',
+					content_type: 'application/json; charset=utf-8',
+					headers: { 'content-type': 'application/json; charset=utf-8' },
+					body: JSON.stringify(SAMPLE_API_RESPONSE),
+				}));
+			});
+		});
+
+		const url = await new Promise<string>((resolve) => {
+			server.listen(0, '127.0.0.1', () => {
+				const addr = server.address() as AddressInfo;
+				resolve(`https://127.0.0.1:${addr.port}`);
+			});
+		});
+
+		const homeRelay: HomeRelayConfig = {
+			enabled: true,
+			url,
+			secret,
+			timeoutMs: 5000,
+			impersonate: 'chrome',
+		};
+		const brokenCurlCffi: CurlCffiFallbackConfig = {
+			enabled: true,
+			uvPath: '/nonexistent/should-not-be-called',
+			projectDir: '/nonexistent',
+			impersonate: 'chrome',
+			timeoutMs: 5000,
+		};
+
+		try {
+			const s1 = await summarize(sampleUrl, { homeRelay });
+			expect(s1?.title).toBe('Nクール ぬいぐるみ ニシキアナゴ L(BK26)');
+
+			const s2 = await summarize(sampleUrl, { homeRelay, curlCffiFallback: brokenCurlCffi });
+			expect(s2?.title).toBe('Nクール ぬいぐるみ ニシキアナゴ L(BK26)');
+			expect(hits).toBe(2);
+		} finally {
+			tls.setDefaultCACertificates(origCas);
+			await new Promise<void>(resolve => server.close(() => resolve()));
+		}
 	});
 });

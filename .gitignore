@@ -26,3 +26,4 @@ data/parse-failures.jsonl
 data/parse-failures-blocked.jsonl
 
 data/public-previews.json*
+data/previews.sqlite*

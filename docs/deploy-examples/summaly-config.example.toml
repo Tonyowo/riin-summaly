@@ -1,4 +1,4 @@
-# summaly Fastify モードの設定例 (deploy 向け、phase16.3 整理版)。
+# summaly Fastify モードの設定例 (deploy 向け)。
 # `pnpm serve /etc/summaly/config.toml` で読み込む想定。
 # 詳細は /config.example.toml またはリポジトリの docs/SETUP.md を参照。
 
@@ -14,32 +14,61 @@ port = 3000
 maxAge = 604800
 inMemory = true
 inFlightDedup = true
+# sqlitePath = "/var/cache/summaly/cache.sqlite"  # 省略時は無効 (node:sqlite 未ロード)。inMemory = true との併用を推奨
+# sqliteMaxEntries = 50000                        # SQLite 永続キャッシュの最大エントリ数 (正整数)
 
 [summaly.pdf]
 enabled = false
 
 [scraping.strategy_cache]
-# 経路学習キャッシュ (phase14)。bootstrap (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、
+# 経路学習キャッシュ。bootstrap (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、
 # sqex → proxy 等) を npm 同梱しており、新規環境でも初日から最適経路で動く。
-# **経路依存 fail-fast (phase16.3)**: bootstrap 経路と対応セクションの enabled が不整合だと起動失敗。
-# proxy + curl_cffi の両方を有効化してから enabled = true に切り替える。
+# 無効化された経路のエントリは hedged race で中立スキップされる。
 enabled = false
 # runtimePath = "/var/cache/summaly/domain-strategy.jsonl"  # 学習結果の永続化先 (省略時 in-memory)
 
 [scraping.proxy]
-# CF Workers proxy 経由の救援 (phase12.1)。Amazon class IP block 用。
+# CF Workers proxy 経由の救援。Amazon class IP block 用。
 # secret は env SUMMALY_PROXY_SECRET 経由で渡す (TOML 直書き避け)。
 # Worker のデプロイ手順は tools/cf-proxy-worker/README.md 参照。
-# 発火対象 host は bootstrap.jsonl から自動導出される (phase16.3、`domains` 設定不要)。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定不要)。
 enabled = false
-# url = "https://summaly-proxy.<your>.workers.dev"
+url = "https://summaly-proxy.<your>.workers.dev"
+secret = "..."                          # 推奨: env SUMMALY_PROXY_SECRET 経由
+# startupCheck = true                   # 起動時に `${url}/health` を GET して疎通確認 (false でスキップ)
 
 [scraping.curl_cffi]
-# curl_cffi (libcurl-impersonate) で TLS フィンガープリント偽装救援 (phase12.5、yodobashi 等)。
+# curl_cffi (libcurl-impersonate) で TLS フィンガープリント偽装救援 (yodobashi 等)。
 # **運用要件**: production server に `uv` インストール + `cd tools/curl-cffi-fetcher && uv sync` 必須。
-# 発火対象 host は bootstrap.jsonl から自動導出される (phase16.3、`domains` 設定不要)。
+# hedged race の challenger として全 https: URL に対して並列発火する (`domains` 設定不要)。
 enabled = false
-# projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"
+projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"
+uvPath = "/root/.local/bin/uv"          # PATH 上に uv があれば省略可
+# impersonate = "chrome"                # 最新 Chrome 追従。`firefox135` / `safari18_0` 等も可
+# 常駐デーモンを使う場合のみ指定 (daemonUrl と socketPath は排他。省略時は従来の spawn-per-request):
+# socketPath = "/run/summaly/curl-cffi.sock"
+# daemonUrl = "http://127.0.0.1:8788"
+# daemonSecret = "..."                  # 推奨: env SUMMALY_CURL_CFFI_SECRET 経由 (デーモン側は SUMMALY_DAEMON_SECRET)
+
+[scraping.home_relay]
+# 自宅回線上の fetch-daemon (--home-relay) を経由する residential egress 経路 (オプトイン)。
+# https: または Tailscale (100.64.0.0/10 / *.ts.net) の http: のみ許可。
+enabled = false
+url = "https://home-relay.<your-domain>.com"
+secret = "..."                          # 推奨: env SUMMALY_HOME_RELAY_SECRET 経由
+# timeoutMs = 30000
+# impersonate = "chrome"
+# onlyOnFallback = true                 # true: 他経路全滅時 (非確定エラー) のみ Stage 2 で発火し学習記録しない
+
+[scraping.browser_render]
+# 薄口 (thin) 判定後、または条件を満たす取得エラー後のみ Cloudflare Browser Run Worker 経由で再抽出するオプトイン経路。
+# デプロイ手順は tools/cf-browser-worker/README.md 参照。
+enabled = false
+url = "https://summaly-browser.<your>.workers.dev"  # オリジンのみ（https: 必須、パス・クエリ不可）
+secret = "..."                          # 推奨: env SUMMALY_BROWSER_RENDER_SECRET 経由
+# timeoutMs = 15000
+# dailyBrowserSeconds = 480             # UTC 日ごとのブラウザ時間上限 (Free 枠 600 秒の 80%)
+# fetchErrorDailyBrowserSeconds = 180   # 取得エラー起因の描画の UTC 日次上限 (0 で無効、dailyBrowserSeconds 以下)
 
 [scraping.fallback]
 # phase18 hedge race の fallback_ua 経路として並列発火する (旧 phase11.9 cascade を継承)。
@@ -65,8 +94,13 @@ allowed = [
   "kakuyomu",
   "google-drive",
   "shazam",
-  # nitori プラグインは fail mode J (datacenter IP 全般 block) で本番では救援不可。
-  # 家庭用 IP / 一般 ISP からの利用なら有効化する余地あり。Playwright 統合 (phase15.1) 完了後に再評価。
+  "vimeo",
+  "soundcloud",
+  "speakerdeck",
+  "reddit",
+  "flickr",
+  # nitori プラグインは fail mode J (datacenter IP 全般 block) で VPS 単体では救援不可。
+  # [scraping.home_relay] 有効時は本番 VPS からも home_relay 優先で利用可 (家庭用 IP なら curl_cffi 単独も可)。
   # "nitori",
   # 性的コンテンツを含むサイトの組み込みプラグイン。有効化したい場合のみコメントを外す:
   # "dlsite",
@@ -83,8 +117,8 @@ parseFailureLog = false
 # parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 
 [embed]
-# `/embed` エンドポイント (phase13.1)。renderEmbed 実装プラグイン (syosetu / kakuyomu) で
-# iframe HTML を返す。phase16.3 で publicUrl が embed 配下に移動、allowedPlugins は廃止。
+# `/embed` エンドポイント。renderEmbed 実装プラグイン (syosetu / kakuyomu / google-drive /
+# dmm / dlsite / iwara / komiflo / nijie) のうち `[plugins].allowed` に含まれるものが自動で対象になる。
 enabled = false
-# publicUrl = "https://summaly.example.com"   # https: 必須
-# frameAncestors = ["*"]                      # 商用運用は ["https://misskey.example.com"] 等で制限
+publicUrl = "https://summaly.<your-domain>.com"   # https: 必須
+# frameAncestors = ["*"]                          # 商用運用は ["https://misskey.example.com"] 等で制限

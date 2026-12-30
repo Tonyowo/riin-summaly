@@ -1,6 +1,7 @@
 import type Summary from '@/summary.js';
 import type { GeneralScrapingOptions } from '@/general.js';
 import { viaCurlCffi } from '@/utils/curl-cffi-fetch.js';
+import { viaHomeRelay } from '@/utils/home-relay.js';
 import { DEFAULT_MAX_RESPONSE_SIZE } from '@/utils/got.js';
 import { StatusError } from '@/utils/status-error.js';
 
@@ -20,13 +21,11 @@ export const name = 'nitori';
  * 自動学習するが、ニトリは JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無く、
  * かつ TLS + UA の二重 block で経路が curl_cffi に一意確定するため hardcode で十分。
  *
- * `getJson` の経路学習キャッシュ統合は phase15.5 (仮) で別途検討。
- *
- * **運用要件 (Fastify モード前提)**:
- * - `[scraping.curl_cffi]` で `enabled = true` + `domains = ["nitori-net.jp"]`
+ * **運用要件**:
+ * - `[scraping.curl_cffi]` で `enabled = true`
  * - production server に `uv` をインストール + `cd tools/curl-cffi-fetcher && uv sync`
  *
- * curl_cffi 設定が無効/対象外なら明示エラーを throw する (silent fail を避ける)。
+ * curl_cffi 設定が無効なら明示エラーを throw する (silent fail を避ける)。
  */
 const NITORI_HOST = /^(?:www\.)?nitori-net\.jp$/;
 const PRODUCT_PATH = /^\/ec\/product\/([^/]+)\/?$/;
@@ -40,6 +39,9 @@ const DEFAULT_SITENAME = 'ニトリネット';
  * 20 秒空回りする純損失を避けるために宣言する (yodobashi と同じ理由)。
  */
 export const skipRedirectResolution = true;
+
+/** 商品 API が WAF に弾かれても、商品ページそのものには OGP があり Browser Run で救える (phase24.8 Step 1 で実測) */
+export const browserRenderOnFetchError = true;
 
 export function test(url: URL): boolean {
 	return NITORI_HOST.test(url.hostname) && PRODUCT_PATH.test(url.pathname);
@@ -141,13 +143,19 @@ export function buildSummaryFromApi(body: unknown): Summary {
 		? stripAndTruncate(rawDescription)
 		: null;
 
-	const mediasList = b.skuData?.mediasList;
-	const firstImage = Array.isArray(mediasList)
-		? mediasList.find(m => m.type === 'image' && typeof m.url === 'string')
-		: undefined;
-	const thumbnailFromMedia = firstImage != null && typeof firstImage.url === 'string'
-		? firstImage.url
-		: null;
+	const mediasList: unknown = b.skuData?.mediasList;
+	let thumbnailFromMedia: string | null = null;
+	if (Array.isArray(mediasList)) {
+		for (const item of mediasList) {
+			if (item != null && typeof item === 'object') {
+				const m = item as Record<string, unknown>;
+				if (m.type === 'image' && typeof m.url === 'string' && m.url.length > 0) {
+					thumbnailFromMedia = m.url;
+					break;
+				}
+			}
+		}
+	}
 
 	const brandIcon = typeof b.brand?.imageUrl === 'string' && b.brand.imageUrl.length > 0
 		? b.brand.imageUrl
@@ -182,28 +190,32 @@ export async function summarize(url: URL, opts?: GeneralScrapingOptions): Promis
 
 	const apiUrl = buildApiUrl(sku);
 
+	const homeRelay = opts?.homeRelay;
 	const curlCffi = opts?.curlCffiFallback;
-	if (curlCffi == null || !curlCffi.enabled) {
-		throw new Error('nitori plugin requires curl_cffi fallback to be enabled (configure [scraping.curl_cffi] with enabled = true)');
-	}
-	// phase18.1: `curlCffiFallback.domains` 撤廃。SSRF 防御は Python 側 `assert_public_ip` で実施。
-	// `nitori-net.jp` の制約は本プラグインの `test()` で host match していることで担保済み。
-
-	const response = await viaCurlCffi(
-		{
-			url: apiUrl,
-			method: 'GET',
-			headers: {
-				accept: 'application/json, */*',
-				'accept-language': opts?.lang ?? 'ja',
-			},
-			typeFilter: /^application\/(?:json|.*\+json)/,
-			contentLengthLimit: opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE,
-			responseTimeout: opts?.responseTimeout,
-			operationTimeout: opts?.operationTimeout,
+	const reqArgs = {
+		url: apiUrl,
+		method: 'GET' as const,
+		headers: {
+			accept: 'application/json, */*',
+			'accept-language': opts?.lang ?? 'ja',
 		},
-		curlCffi,
-	);
+		typeFilter: /^application\/(?:json|.*\+json)/,
+		contentLengthLimit: opts?.contentLengthLimit ?? DEFAULT_MAX_RESPONSE_SIZE,
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
+	};
+
+	let response;
+	if (homeRelay != null && homeRelay.enabled && homeRelay.secret !== '') {
+		response = await viaHomeRelay(reqArgs, homeRelay);
+	} else if (curlCffi != null && curlCffi.enabled) {
+		response = await viaCurlCffi(reqArgs, curlCffi);
+	} else {
+		throw new Error(
+			'nitori plugin requires curl_cffi fallback or home_relay to be enabled '
+			+ '(configure [scraping.home_relay] or [scraping.curl_cffi] with enabled = true)',
+		);
+	}
 
 	let body: unknown;
 	try {

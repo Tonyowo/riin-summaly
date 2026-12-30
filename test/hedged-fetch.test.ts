@@ -285,7 +285,184 @@ describe('hedgedRace', () => {
 		expect(result.winnerStrategy).toBe('fallback_ua');
 	});
 
+	test('thresholdMs === 0 で champion と challengers を即時並列発火する', async () => {
+		const started: DomainStrategy[] = [];
+		const fetchFn: FetchStrategyFn<string> = async (strategy, signal) => {
+			started.push(strategy);
+			return makeFetchByStrategy({
+				default: { delayMs: 200, result: 'data:default', abortable: true },
+				proxy: { delayMs: 50, result: 'data:proxy', abortable: true },
+			})(strategy, signal);
+		};
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['proxy'], thresholdMs: 0 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(100);
+		const result = await racePromise;
+
+		expect(started).toEqual(['default', 'proxy']);
+		expect(result.hedgeFired).toBe(true);
+		expect(result.winnerStrategy).toBe('proxy');
+	});
+
+	test('champion が thin/invalid で全 challenger が失敗したとき champion の結果をフォールバック返却する', async () => {
+		const fetchFn = makeFetchByStrategy({
+			default: { delayMs: 50, result: 'thin:champion-html' },
+			fallback_ua: { delayMs: 80, result: null, throwOn: true },
+			proxy: { delayMs: 90, result: null, throwOn: true },
+		});
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['fallback_ua', 'proxy'], thresholdMs: 5000 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(200);
+		const result = await racePromise;
+
+		expect(result.hedgeFired).toBe(true);
+		expect(result.winnerStrategy).toBe('default');
+		expect(result.response).toBe('thin:champion-html');
+		expect(result.outcomes.default).toBe('invalid');
+		expect(result.outcomes.fallback_ua).toBe('error');
+		expect(result.outcomes.proxy).toBe('error');
+	});
+
+	test('勝者確定時のスナップショットに、先行して失敗した敗者 (error / gate_failed) と中断された経路 (aborted) の outcomes がすべて残る', async () => {
+		const fetchFn = makeFetchByStrategy({
+			default: { delayMs: 2000, result: 'data:slow', abortable: true },
+			proxy: { delayMs: 0, result: null }, // gate_failed
+			curl_cffi: { delayMs: 50, result: null, throwOn: true }, // error
+			fallback_ua: { delayMs: 120, result: 'data:winner', abortable: true }, // winner
+		});
+
+		const racePromise = hedgedRace(
+			{ champion: 'default', challengers: ['fallback_ua', 'proxy', 'curl_cffi'], thresholdMs: 0 },
+			fetchFn,
+			isValid,
+		);
+		await vi.advanceTimersByTimeAsync(200);
+		const result = await racePromise;
+
+		expect(result.winnerStrategy).toBe('fallback_ua');
+		expect(result.outcomes.fallback_ua).toBe('valid');
+		expect(result.outcomes.proxy).toBe('gate_failed');
+		expect(result.outcomes.curl_cffi).toBe('error');
+		expect(result.outcomes.default).toBe('aborted');
+	});
+
 	test('ALL_STRATEGIES export が DomainStrategy 全部を網羅', () => {
-		expect(ALL_STRATEGIES).toEqual(['default', 'fallback_ua', 'proxy', 'curl_cffi']);
+		expect(ALL_STRATEGIES).toEqual(['default', 'fallback_ua', 'proxy', 'curl_cffi', 'home_relay']);
+	});
+
+	test('fallbackChallengers は Stage 1 成功・final error 時は発火せず、Stage 1 全滅時のみ発火する', async () => {
+		const startedWin: DomainStrategy[] = [];
+		const winPromise = hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				startedWin.push(strategy);
+				if (strategy === 'proxy') return 'data:proxy-ok';
+				throw new Error(`${strategy} failed`);
+			},
+			isValid,
+		);
+		const winResult = await winPromise;
+		expect(winResult.winnerStrategy).toBe('proxy');
+		expect(startedWin).not.toContain('home_relay');
+
+		const startedFinal: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 5000,
+				isFinalError: () => true,
+			},
+			async (strategy) => {
+				startedFinal.push(strategy);
+				throw new Error('404 Not Found');
+			},
+			isValid,
+		)).rejects.toThrow(/404/);
+		expect(startedFinal).toEqual(['default']);
+
+		const startedFallback: DomainStrategy[] = [];
+		const fbResult = await hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				startedFallback.push(strategy);
+				if (strategy === 'home_relay') return 'data:home-ok';
+				throw new Error(`${strategy} blocked`);
+			},
+			isValid,
+		);
+		expect(fbResult.winnerStrategy).toBe('home_relay');
+		expect(fbResult.hedgeFired).toBe(true);
+		expect(fbResult.outcomes.home_relay).toBe('valid');
+		expect(startedFallback).toContain('home_relay');
+
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+			},
+			async (strategy) => {
+				throw new Error(`${strategy} failed`);
+			},
+			isValid,
+		)).rejects.toThrow(/home_relay: home_relay failed/);
+	});
+
+	test('fallbackChallengers は Stage 1 のいずれかの経路に final error がある場合や締切超過時は発火しない', async () => {
+		const startedFinalChallenger: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+				isFinalError: (e) => e instanceof Error && e.message.includes('410'),
+			},
+			async (strategy) => {
+				startedFinalChallenger.push(strategy);
+				if (strategy === 'proxy') throw new Error('410 Gone');
+				throw new Error('500 Server Error');
+			},
+			isValid,
+		)).rejects.toThrow();
+		expect(startedFinalChallenger).not.toContain('home_relay');
+
+		const startedPastDeadline: DomainStrategy[] = [];
+		await expect(hedgedRace(
+			{
+				champion: 'default',
+				challengers: ['proxy'],
+				fallbackChallengers: ['home_relay'],
+				thresholdMs: 0,
+				deadlineMs: Date.now() - 10,
+			},
+			async (strategy) => {
+				startedPastDeadline.push(strategy);
+				throw new Error('500 Server Error');
+			},
+			isValid,
+		)).rejects.toThrow();
+		expect(startedPastDeadline).not.toContain('home_relay');
 	});
 });

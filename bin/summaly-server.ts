@@ -21,8 +21,10 @@ import { createPlugins } from '../cn/plugins.mjs';
 import { withSiteIcon } from '../cn/site-icons.mjs';
 import Fastify from 'fastify';
 import Summaly from '../src/index.js';
+import { destroyDefaultAgents } from '../src/utils/agent.js';
+import { killActiveCurlCffiProcesses } from '../src/utils/curl-cffi-fetch.js';
 import { parseTomlConfig } from './config-loader.js';
-import { runConfigHealthchecks } from './healthcheck.js';
+import { checkCurlCffiDaemonHealth, checkProxyReachability, runConfigHealthchecks } from './healthcheck.js';
 
 const configPath = process.argv[2] ?? process.env.SUMMALY_CONFIG_PATH ?? './config.toml';
 
@@ -38,6 +40,8 @@ try {
 // `enabled = true` の各セクション設定値が placeholder のままだったり、uv が PATH に無い等を fail-fast。
 try {
 	runConfigHealthchecks(cfg);
+	await checkProxyReachability(cfg);
+	await checkCurlCffiDaemonHealth(cfg);
 } catch (e) {
 	console.error(`[summaly-server] healthcheck failed:\n${e instanceof Error ? e.message : String(e)}`);
 	process.exit(1);
@@ -68,13 +72,20 @@ await app.register(Summaly, cfg.summaly);
 const host = cfg.server.host ?? '127.0.0.1';
 const port = cfg.server.port ?? 3000;
 
+let shuttingDown = false;
 const shutdown = async (signal: string): Promise<void> => {
+	if (shuttingDown) return;
+	shuttingDown = true;
 	app.log.info(`received ${signal}, closing...`);
 	try {
 		await app.close();
+		killActiveCurlCffiProcesses();
+		destroyDefaultAgents();
 		process.exit(0);
 	} catch (e) {
 		app.log.error(e);
+		killActiveCurlCffiProcesses();
+		destroyDefaultAgents();
 		process.exit(1);
 	}
 };

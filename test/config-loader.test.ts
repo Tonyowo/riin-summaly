@@ -12,7 +12,7 @@
  * - `useRange` の internal default を true に
  */
 
-import { describe, expect, test } from 'vitest';
+import { afterEach, describe, expect, test } from 'vitest';
 import { parseTomlConfigString } from '../bin/config-loader.js';
 
 describe('parseTomlConfigString — 基本パース', () => {
@@ -337,39 +337,14 @@ describe('parseTomlConfigString — [scraping.proxy] (phase12.1, phase16.3 で d
 		const prev = process.env.SUMMALY_PROXY_SECRET;
 		process.env.SUMMALY_PROXY_SECRET = 'env-secret';
 		try {
-			// strategy_cache 無効で bootstrap 読まないが、proxy enabled=true で domains 空エラーが出るので
-			// bootstrap 不在のテスト用 path を渡して空でも成立させる
 			const cfg = parseTomlConfigString(`
 				[scraping.strategy_cache]
-				enabled = true
-				bootstrapPath = "/tmp/nonexistent-bootstrap-${Date.now()}.jsonl"
+				enabled = false
 
 				[scraping.proxy]
 				enabled = true
 				url = "https://x.workers.dev"
 				secret = "config-secret"
-			`);
-			// bootstrap 不在なので domains が空 → そもそも proxyFallback は domain check で起動失敗するはず
-			// 修正: 非存在 bootstrap だと domains 空で起動失敗。secret 優先テストとしては bootstrap 不在では確認不能
-			// 同梱 bootstrap を使い curl_cffi も同時 enable する形で書き直す
-			void cfg;
-		} catch {
-			// 上記は domains 空で起動失敗するためここに来る (= proxy.secret テストとしては別の経路)
-		}
-		// 同梱 bootstrap + curl_cffi 同時有効化で本来の secret 優先確認
-		try {
-			const cfg = parseTomlConfigString(`
-				[scraping.strategy_cache]
-				enabled = true
-
-				[scraping.proxy]
-				enabled = true
-				url = "https://x.workers.dev"
-				secret = "config-secret"
-
-				[scraping.curl_cffi]
-				enabled = true
-				projectDir = "/path"
 			`);
 			expect(cfg.summaly.proxyFallback?.secret).toBe('env-secret');
 		} finally {
@@ -391,6 +366,34 @@ describe('parseTomlConfigString — [scraping.proxy] (phase12.1, phase16.3 で d
 			secret = "s"
 		`);
 		expect(cfg.summaly.proxyFallback?.enabled).toBe(true);
+		expect(cfg.summaly.proxyFallback?.startupCheck).toBe(true);
+	});
+
+	test('startupCheck = false を反映する', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.strategy_cache]
+			enabled = false
+
+			[scraping.proxy]
+			enabled = true
+			url = "https://x.workers.dev"
+			secret = "s"
+			startupCheck = false
+		`);
+		expect(cfg.summaly.proxyFallback?.startupCheck).toBe(false);
+	});
+
+	test('startupCheck が boolean 以外なら起動失敗', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.strategy_cache]
+			enabled = false
+
+			[scraping.proxy]
+			enabled = true
+			url = "https://x.workers.dev"
+			secret = "s"
+			startupCheck = "false"
+		`)).toThrow(TypeError);
 	});
 });
 
@@ -413,7 +416,7 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 		expect(cfg.summaly.curlCffiFallback).toBeDefined();
 		expect(cfg.summaly.curlCffiFallback?.projectDir).toBe('/path/to/curl-cffi-fetcher');
 		expect(cfg.summaly.curlCffiFallback?.uvPath).toBe('uv');
-		expect(cfg.summaly.curlCffiFallback?.impersonate).toBe('chrome120');
+		expect(cfg.summaly.curlCffiFallback?.impersonate).toBe('chrome');
 		// phase18.1: categories / domains 撤廃 (hedge race ですべての URL に対して並列発火)
 	});
 
@@ -425,6 +428,162 @@ describe('parseTomlConfigString — [scraping.curl_cffi] (phase12.5, phase16.3 �
 			[scraping.curl_cffi]
 			enabled = true
 		`)).toThrow(/scraping\.curl_cffi\.projectDir.*required/);
+	});
+
+	test('daemonUrl 指定時は projectDir 省略可で env シークレットが優先される', () => {
+		const prev = process.env.SUMMALY_CURL_CFFI_SECRET;
+		process.env.SUMMALY_CURL_CFFI_SECRET = 'env-secret';
+		try {
+			const cfg = parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "http://127.0.0.1:8788"
+				daemonSecret = "toml-secret"
+			`);
+			expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBe('http://127.0.0.1:8788');
+			expect(cfg.summaly.curlCffiFallback?.socketPath).toBeUndefined();
+			expect(cfg.summaly.curlCffiFallback?.daemonSecret).toBe('env-secret');
+			expect(cfg.summaly.curlCffiFallback?.projectDir).toBe('');
+		} finally {
+			if (prev === undefined) delete process.env.SUMMALY_CURL_CFFI_SECRET;
+			else process.env.SUMMALY_CURL_CFFI_SECRET = prev;
+		}
+	});
+
+	test('socketPath 指定時は projectDir 省略可', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			socketPath = "/run/summaly/curl-cffi.sock"
+		`);
+		expect(cfg.summaly.curlCffiFallback?.socketPath).toBe('/run/summaly/curl-cffi.sock');
+		expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBeUndefined();
+	});
+
+	test('daemonUrl と socketPath の同時指定は RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "http://127.0.0.1:8788"
+			socketPath = "/run/summaly/curl-cffi.sock"
+		`)).toThrow(/mutually exclusive/);
+	});
+
+	test('daemonUrl が http 以外や loopback 以外なら RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "unix:///run/summaly/curl-cffi.sock"
+		`)).toThrow(/http: scheme/);
+
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			daemonUrl = "https://127.0.0.1:8788"
+		`)).toThrow(/http: scheme/);
+
+		for (const bad of ['http://example.com:8788', 'http://0.0.0.0:8788', 'http://192.168.1.1:8788']) {
+			expect(() => parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "${bad}"
+			`)).toThrow(/loopback host/);
+		}
+
+		for (const ok of ['http://localhost:8788', 'http://[::1]:8788', 'http://127.0.1.1:8788']) {
+			const cfg = parseTomlConfigString(`
+				[scraping.curl_cffi]
+				enabled = true
+				daemonUrl = "${ok}"
+			`);
+			expect(cfg.summaly.curlCffiFallback?.daemonUrl).toBe(ok);
+		}
+	});
+
+	test('socketPath に ":" が含まれるなら RangeError', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.curl_cffi]
+			enabled = true
+			socketPath = "/run/summaly/curl:cffi.sock"
+		`)).toThrow(/must not contain ":"/);
+	});
+});
+
+describe('parseTomlConfigString — [scraping.home_relay]', () => {
+	test('enabled = false なら placeholder 値でも homeRelay は undefined', () => {
+		const cfg = parseTomlConfigString(`
+			[scraping.home_relay]
+			enabled = false
+			url = "https://home-relay.<your-domain>.com"
+			secret = "..."
+		`);
+		expect(cfg.summaly.homeRelay).toBeUndefined();
+	});
+
+	test('https: と Tailscale http: を許可し、既定 onlyOnFallback = true と env 優先を適用する', () => {
+		const prev = process.env.SUMMALY_HOME_RELAY_SECRET;
+		process.env.SUMMALY_HOME_RELAY_SECRET = 'env-home-secret';
+		try {
+			for (const okUrl of [
+				'https://home-relay.example.com',
+				'http://100.64.1.2:8788',
+				'http://mac.tail123.ts.net:8788',
+			]) {
+				const cfg = parseTomlConfigString(`
+					[scraping.home_relay]
+					enabled = true
+					url = "${okUrl}"
+					secret = "toml-secret"
+				`);
+				expect(cfg.summaly.homeRelay).toMatchObject({
+					enabled: true,
+					url: okUrl,
+					secret: 'env-home-secret',
+					onlyOnFallback: true,
+					impersonate: 'chrome',
+				});
+			}
+
+			const cfgExplicit = parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "https://home-relay.example.com"
+				onlyOnFallback = false
+				impersonate = "firefox135"
+				timeoutMs = 15000
+			`);
+			expect(cfgExplicit.summaly.homeRelay).toMatchObject({
+				onlyOnFallback: false,
+				impersonate: 'firefox135',
+				timeoutMs: 15000,
+			});
+		} finally {
+			if (prev === undefined) delete process.env.SUMMALY_HOME_RELAY_SECRET;
+			else process.env.SUMMALY_HOME_RELAY_SECRET = prev;
+		}
+	});
+
+	test('非 Tailscale http: と secret 未設定は RangeError で起動拒否する', () => {
+		for (const badUrl of ['http://192.168.1.5:8788', 'http://127.0.0.1:8788', 'http://example.com:8788']) {
+			expect(() => parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "${badUrl}"
+				secret = "s"
+			`)).toThrow(/https: or Tailscale http:/);
+		}
+
+		const prev = process.env.SUMMALY_HOME_RELAY_SECRET;
+		delete process.env.SUMMALY_HOME_RELAY_SECRET;
+		try {
+			expect(() => parseTomlConfigString(`
+				[scraping.home_relay]
+				enabled = true
+				url = "https://home-relay.example.com"
+			`)).toThrow(/SUMMALY_HOME_RELAY_SECRET/);
+		} finally {
+			if (prev !== undefined) process.env.SUMMALY_HOME_RELAY_SECRET = prev;
+		}
 	});
 });
 
@@ -507,12 +666,56 @@ describe('parseTomlConfigString — [embed] (phase13.1, phase16.3 改修)', () =
 		`)).toThrow(/embed\.publicUrl.*https:/);
 	});
 
-	test('frameAncestors の origin only 検証 (CSP インジェクション防御)', () => {
+	test('frameAncestors の origin only 検証 (CSP インジェクション / userinfo / trailing slash 防御)', () => {
 		expect(() => parseTomlConfigString(`
 			[embed]
 			enabled = true
 			frameAncestors = ["https://example.com; script-src *"]
-		`)).toThrow(/embed\.frameAncestors.*must be a URL/);
+		`)).toThrow(/embed\.frameAncestors/);
+		expect(() => parseTomlConfigString(`
+			[embed]
+			enabled = true
+			frameAncestors = ["https://user:pass@example.com"]
+		`)).toThrow(/embed\.frameAncestors/);
+		expect(() => parseTomlConfigString(`
+			[embed]
+			enabled = true
+			frameAncestors = ["https://example.com/"]
+		`)).toThrow(/embed\.frameAncestors/);
+	});
+
+	test('inMemoryMaxEntries は正の整数のみ許可する', () => {
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			inMemoryMaxEntries = 0
+		`)).toThrow(/inMemoryMaxEntries/);
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			inMemoryMaxEntries = 1.5
+		`)).toThrow(/inMemoryMaxEntries/);
+	});
+
+	test('scraping.proxy.url が不正 URL なら起動失敗（placeholder URL は healthcheck 側へ通す）', () => {
+		expect(() => parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "not-a-url"
+			secret = "real-secret"
+		`)).toThrow(/scraping\.proxy\.url/);
+		expect(() => parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "ftp://example.com"
+			secret = "real-secret"
+		`)).toThrow(/scraping\.proxy\.url/);
+		// `<your>` を含む placeholder は config-loader を通過し、healthcheck が対処案内付きエラーを出す
+		const placeholderCfg = parseTomlConfigString(`
+			[scraping.proxy]
+			enabled = true
+			url = "https://summaly-proxy.<your>.workers.dev"
+			secret = "real-secret"
+		`);
+		expect(placeholderCfg.summaly.proxyFallback?.url).toBe('https://summaly-proxy.<your>.workers.dev');
 	});
 });
 
@@ -568,5 +771,196 @@ describe('parseTomlConfigString — example ファイルの起動互換性', () 
 		const fs = await import('node:fs');
 		const text = fs.readFileSync('docs/deploy-examples/summaly-config.example.toml', 'utf8');
 		expect(() => parseTomlConfigString(text)).not.toThrow();
+	});
+});
+
+describe('parseTomlConfigString — [summaly.cache] SQLite 永続キャッシュ', () => {
+	test('sqlitePath / sqliteMaxEntries を SummalyOptions にマップする', () => {
+		const cfg = parseTomlConfigString(`
+			[summaly.cache]
+			inMemory = true
+			sqlitePath = "/var/cache/summaly/cache.sqlite"
+			sqliteMaxEntries = 20000
+		`);
+		expect(cfg.summaly.sqliteCachePath).toBe('/var/cache/summaly/cache.sqlite');
+		expect(cfg.summaly.sqliteCacheMaxEntries).toBe(20000);
+	});
+
+	test('省略時は undefined', () => {
+		const cfg = parseTomlConfigString(`
+			[summaly.cache]
+			inMemory = true
+		`);
+		expect(cfg.summaly.sqliteCachePath).toBeUndefined();
+		expect(cfg.summaly.sqliteCacheMaxEntries).toBeUndefined();
+	});
+
+	test('空文字の sqlitePath は RangeError で拒否する', () => {
+		expect(() => parseTomlConfigString(`
+			[summaly.cache]
+			sqlitePath = "   "
+		`)).toThrow(/sqlitePath.*must not be empty/);
+	});
+
+	test('0・負数・小数の sqliteMaxEntries は RangeError で拒否する', () => {
+		for (const bad of ['0', '-5', '12.5']) {
+			expect(() => parseTomlConfigString(`
+				[summaly.cache]
+				sqliteMaxEntries = ${bad}
+			`)).toThrow(/positive integer/);
+		}
+	});
+});
+
+describe('parseTomlConfigString — [scraping.browser_render]', () => {
+	const origEnv = process.env.SUMMALY_BROWSER_RENDER_SECRET;
+
+	afterEach(() => {
+		if (origEnv === undefined) delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		else process.env.SUMMALY_BROWSER_RENDER_SECRET = origEnv;
+	});
+
+	test('未設定 / enabled = false では browserRender は undefined', () => {
+		expect(parseTomlConfigString('').summaly.browserRender).toBeUndefined();
+		const cfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = false
+			url = "https://summaly-browser.<your>.workers.dev"
+			secret = "..."
+		`);
+		expect(cfg.summaly.browserRender).toBeUndefined();
+	});
+
+	test('enabled = true で既定値・env secret 優先が反映される', () => {
+		delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		const cfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "toml-secret"
+		`);
+		expect(cfg.summaly.browserRender).toEqual({
+			enabled: true,
+			url: 'https://summaly-browser.example.workers.dev',
+			secret: 'toml-secret',
+			timeoutMs: 15000,
+			dailyBrowserSeconds: 480,
+			fetchErrorDailyBrowserSeconds: 180,
+		});
+
+		process.env.SUMMALY_BROWSER_RENDER_SECRET = 'env-secret';
+		const envCfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			timeoutMs = 20000
+			dailyBrowserSeconds = 300
+			fetchErrorDailyBrowserSeconds = 0
+		`);
+		expect(envCfg.summaly.browserRender?.secret).toBe('env-secret');
+		expect(envCfg.summaly.browserRender?.timeoutMs).toBe(20000);
+		expect(envCfg.summaly.browserRender?.dailyBrowserSeconds).toBe(300);
+		expect(envCfg.summaly.browserRender?.fetchErrorDailyBrowserSeconds).toBe(0);
+
+		const smallCapCfg = parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			dailyBrowserSeconds = 60
+		`);
+		expect(smallCapCfg.summaly.browserRender?.fetchErrorDailyBrowserSeconds).toBe(60);
+	});
+
+	test('url 欠如・非 https・userinfo・private IP・secret 欠如・未知キー・不正数値を拒否する', () => {
+		delete process.env.SUMMALY_BROWSER_RENDER_SECRET;
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			secret = "s"
+		`)).toThrow(/browser_render\.url/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "http://summaly-browser.example.workers.dev"
+			secret = "s"
+		`)).toThrow(/https:/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://user:pw@summaly-browser.example.workers.dev"
+			secret = "s"
+		`)).toThrow(/userinfo/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://127.0.0.1:8787"
+			secret = "s"
+		`)).toThrow(/private|non-public/);
+		for (const badOrigin of [
+			'https://summaly-browser.example.workers.dev/render',
+			'https://summaly-browser.example.workers.dev?a=1',
+			'https://summaly-browser.example.workers.dev#frag',
+		]) {
+			expect(() => parseTomlConfigString(`
+				[scraping.browser_render]
+				enabled = true
+				url = "${badOrigin}"
+				secret = "s"
+			`)).toThrow(/origin only/);
+		}
+		expect(parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev/"
+			secret = "s"
+		`).summaly.browserRender?.url).toBe('https://summaly-browser.example.workers.dev/');
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+		`)).toThrow(/SUMMALY_BROWSER_RENDER_SECRET/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			unknownKey = true
+		`)).toThrow(/unknown key/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			timeoutMs = 0
+		`)).toThrow(/positive integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			dailyBrowserSeconds = -1
+		`)).toThrow(/positive integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			fetchErrorDailyBrowserSeconds = -1
+		`)).toThrow(/non-negative integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			fetchErrorDailyBrowserSeconds = 12.5
+		`)).toThrow(/non-negative integer/);
+		expect(() => parseTomlConfigString(`
+			[scraping.browser_render]
+			enabled = true
+			url = "https://summaly-browser.example.workers.dev"
+			secret = "s"
+			dailyBrowserSeconds = 120
+			fetchErrorDailyBrowserSeconds = 180
+		`)).toThrow(/must not exceed/);
 	});
 });

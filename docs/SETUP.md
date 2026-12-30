@@ -12,15 +12,18 @@ summaly を Misskey 等のフロントエンドから利用するために、**�
 - [最小起動](#最小起動)
 - [Fastify モード固有のオプション](#fastify-モード固有のオプション)
 - [キャッシュ戦略](#キャッシュ戦略)
-- [経路優先システム俯瞰 (phase11.9 / 12.1 / 12.5 / 14)](#経路優先システム俯瞰-phase119--121--125--14)
-- [Bot block フォールバック UA リトライ (phase11.9)](#bot-block-フォールバック-ua-リトライ-phase119)
-- [Outbound proxy フォールバック (phase12.1)](#outbound-proxy-フォールバック-phase121)
-- [curl_cffi (TLS layer bot block) フォールバック (phase12.5)](#curl_cffi-tls-layer-bot-block-フォールバック-phase125)
-- [経路学習キャッシュ (phase14 Step 1)](#経路学習キャッシュ-phase14-step-1)
-- [パース失敗ドメインのログ蓄積 (phase10.1)](#パース失敗ドメインのログ蓄積-phase101)
+- [経路優先システム俯瞰 (hedged race / 経路学習キャッシュ)](#経路優先システム俯瞰)
+- [Bot block フォールバック UA / hedged race 設定](#bot-block-フォールバック-ua--hedged-race-設定)
+- [Outbound proxy (Cloudflare Workers)](#outbound-proxy-cloudflare-workers)
+- [curl_cffi (TLS layer bot block 対策)](#curl_cffi-tls-layer-bot-block-対策)
+- [自宅回線リレー (`home_relay`、オプトイン)](#自宅回線リレー-home_relayオプトイン)
+- [Cloudflare Browser Run フォールバック (`browser_render`、オプトイン)](#cloudflare-browser-run-フォールバック-browser_renderオプトイン)
+- [経路学習キャッシュ](#経路学習キャッシュ)
+- [`/embed` エンドポイント](#embed-エンドポイント)
+- [パース失敗ドメインのログ蓄積](#パース失敗ドメインのログ蓄積)
 - [バージョン確認エンドポイント `GET /v`](#バージョン確認エンドポイント-get-v)
-- [エラーレスポンスのカテゴリ (phase11.2)](#エラーレスポンスのカテゴリ-phase112)
-- [エラー観測ログ (phase11.8)](#エラー観測ログ-phase118)
+- [エラーレスポンスのカテゴリ](#エラーレスポンスのカテゴリ)
+- [エラー観測ログ](#エラー観測ログ)
 - [PDF 対応](#pdf-対応)
 - [プラグインの絞り込み](#プラグインの絞り込み)
 - [HTTP エージェント / プロキシ / IP family](#http-エージェント--プロキシ--ip-family)
@@ -43,8 +46,8 @@ summaly を Misskey 等のフロントエンドから利用するために、**�
 ----------------------------------------------------------------
 
 ```bash
-git clone https://github.com/fruitriin/summaly.git
-cd summaly
+git clone https://github.com/fruitriin/riin-summaly.git
+cd riin-summaly
 pnpm install --frozen-lockfile
 pnpm build
 cp config.example.toml config.toml   # 設定をコピーして編集する
@@ -98,10 +101,12 @@ Fastify モード固有のオプション
 |:--|:--|:--|:--|:--|
 | **cacheMaxAge** | `[summaly.cache] maxAge` | *number* | 成功レスポンスの `Cache-Control: public, max-age=<秒>`。`0` で `no-store` | `604800` (1 週間) |
 | **cacheErrorMaxAge** | `[summaly.cache] errorMaxAge` | *number* | エラーレスポンスの `Cache-Control` | `3600` (1 時間) |
-| **inMemoryCache** | `[summaly.cache] inMemory` | *boolean* | プロセス内 LRU キャッシュを有効化 | `false` |
+| **inMemoryCache** | `[summaly.cache] inMemory` | *boolean* | プロセス内 LRU キャッシュを有効化 | `false`（`config.example.toml` でもコメントアウトの `false`。本番サーバでは `true` 推奨） |
 | **inMemoryCacheMaxEntries** | `[summaly.cache] inMemoryMaxEntries` | *number* | LRU の最大エントリ数 | `1000` |
+| **sqliteCachePath** | `[summaly.cache] sqlitePath` | *string* | `node:sqlite` による永続 L2 キャッシュのファイルパス（オプトイン、Node.js 22.5+）。`inMemory = true` 併用推奨 | `undefined`（無効） |
+| **sqliteCacheMaxEntries** | `[summaly.cache] sqliteMaxEntries` | *number* | SQLite 永続キャッシュの最大エントリ数 | `50000` |
 | **inFlightDedup** | `[summaly.cache] inFlightDedup` | *boolean* | 同一 URL の並列リクエストを 1 本化（thundering herd 緩和） | `true` |
-| **useRange** | `[summaly] useRange` | *boolean* | `Range: bytes=0-N-1` で先頭領域だけ取得（帯域節約） | `false` |
+| **useRange** | `[summaly] useRange` | *boolean* | `Range: bytes=0-N-1` で先頭領域だけ取得（帯域節約） | `true` |
 | **allowedPlugins** | `[plugins] allowed` | *string[]* | 利用許可するプラグイン名の配列 | `undefined` (全有効) |
 | **enablePdf** | `[summaly.pdf] enabled` | *boolean* | PDF レスポンスのタイトル取得を有効化 | `false` |
 
@@ -112,12 +117,13 @@ Fastify モード固有のオプション
 キャッシュ戦略
 ----------------------------------------------------------------
 
-summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが運用の基本:
+summaly のキャッシュ・流量制御は **5 段重ね** で考えるのが運用の基本:
 
 1. **`Cache-Control` ヘッダ（自動）** — 全レスポンスに `public, max-age=<cacheMaxAge>` が付く。前段の nginx `proxy_cache` / Cloudflare 等が尊重して再リクエストを減らす
 2. **in-flight dedup（`inFlightDedup: true` がデフォルト）** — 同一 URL に並列で来たリクエストを先頭リクエストの結果に集約し、origin への同時アクセスを 1 本化する（thundering herd 緩和）
 3. **インメモリ LRU キャッシュ（`inMemoryCache: true` でオプトイン）** — `Cache-Control` を解釈しない HTTP クライアント（Misskey の Got / node-fetch 等）でも summaly サーバ単独で重複アクセスを抑える
-4. **前段プロキシ / CDN（運用者が用意）** — nginx の `proxy_cache_path` + `proxy_cache_valid` で `Cache-Control` を尊重した永続キャッシュ
+4. **SQLite 永続 L2 キャッシュ（`sqlitePath` 指定でオプトイン）** — Node.js 22.5+ 標準の `node:sqlite` を使い、再起動後もキャッシュを維持する（追加 npm 依存なし）
+5. **前段プロキシ / CDN（運用者が用意）** — nginx の `proxy_cache_path` + `proxy_cache_valid` で `Cache-Control` を尊重した永続キャッシュ
 
 ### `Cache-Control`
 
@@ -143,7 +149,8 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 
 `inMemoryCache: true` でプロセス内に `lru-cache` ベースのキャッシュを持ちます。Misskey の Got / node-fetch は `Cache-Control` を解釈しないので、**前段プロキシなしの構成では事実上必須の設定** です。
 
-- **キャッシュキー**: URL（フラグメント `#...` を除去）+ NULL byte + `lang` クエリ値。`ja` と `en` は別エントリ
+- **キャッシュキー**: URL（フラグメント `#...` 除去、定番トラッキングパラメータ `utm_*` / `fbclid` 等およびホスト限定共有パラメータ `si` / `s` / `t` 等の除外、残クエリのキーソート）+ NULL byte + `lang` クエリ値。`ja` と `en` は別エントリ。origin への取得先 URL 自体は変更しない
+- **プライバシー保護**: キャッシュ格納・返却時の `Summary.url` からも同一ルールでトラッキングパラメータを除去する（最初のリクエスト者の `fbclid` / `utm_*` 等を後続ユーザーへ漏らさない）
 - **TTL**: 成功は `cacheMaxAge`、エラーは `cacheErrorMaxAge`
 - **エントリ上限**: `inMemoryCacheMaxEntries`（デフォルト 1000）。1 エントリは数 KB だが、長い `description` や `data:` thumbnail で大きくなる可能性あり
 - **`X-Cache` ヘッダ**: `HIT` / `MISS` / `HIT-COALESCED` が付く（dedup・LRU 共に無効時は付かない）
@@ -151,7 +158,24 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 #### 注意点
 
 - **5xx エラーもキャッシュされる**: 上流が一時障害から復旧しても `cacheErrorMaxAge` までエラーが返り続けます。プロセス再起動するか `cacheErrorMaxAge` を短く設定して緩和
-- **プロセス再起動でキャッシュは消えます**。永続キャッシュは別実装（要望次第で Redis 等を将来検討）
+- **プロセス再起動でメモリ上のキャッシュは消えます**。再起動後も維持したい場合は後述の `[summaly.cache].sqlitePath`（SQLite 永続 L2 キャッシュ）を有効化してください
+
+### SQLite 永続キャッシュ（L2、オプトイン）
+
+```toml
+[summaly.cache]
+inMemory = true
+sqlitePath = "/var/cache/summaly/cache.sqlite"
+sqliteMaxEntries = 50000
+```
+
+Node.js 22.5+ 標準の `node:sqlite` (`DatabaseSync`) を使った軽量なディスク永続キャッシュ（追加 npm 依存ゼロ）です。`sqlitePath` 未設定時は `node:sqlite` を動的 import すらせず、ファイルも一切作成しません。
+
+- **2 層構成（併用推奨）**: 読み取りは `L1 (inMemory LRU) → in-flight dedup → L2 (SQLite) → origin` の順で、L1 HIT 時は SQLite に一切触りません。L2 HIT 時は残り TTL で L1 へ書き戻し、`X-Cache: HIT` を返します。`inMemory = false` で `sqlitePath` 単独動作も可能ですが、毎リクエストの同期 SQLite 読み出しを避けるため `inMemory = true` 併用を推奨します
+- **キー・TTL・プライバシー**: L1 と同じ `buildCacheKey()` / `stripTrackingParams()` を共有し、トラッキングパラメータ除去済みの `Summary.url` を格納します。成功は `maxAge`、エラーは `errorMaxAge` の TTL を `expires_at` として保持します（`0` 指定時は格納せず `no-store`）
+- **遅延バッチ書き込みとシャットダウン**: `set`・`accessed_at` 更新・期限切れ削除・追い出しは短いデバウンス（既定 75ms）で 1 トランザクションにまとめて flush し、Fastify の `onClose`（`shutdown()` 時の `app.close()`）で同期 flush してから `db.close()` します。**`SIGKILL` や電源断などのハードクラッシュ時に直近数十 ms の未 flush 書き込みが失われることは、キャッシュの性質上許容します**
+- **容量管理と障害時フォールバック**: `sqliteMaxEntries`（既定 `50000`）を超えると定期的に期限切れ行を削除し、`accessed_at` の古い順から追い出します。DB 破損やディスク I/O エラー時は stderr に 1 回だけ警告を出して無効化し、リクエスト処理は継続します
+- **ファイル権限**: キャッシュには過去にプレビューされた URL が含まれるため、1 プロセス 1 ファイル運用を前提とし、作成される親ディレクトリは `0700`、DB ファイルおよび `-wal` / `-shm` は `chmod 600` に自動制限されます。複数プロセスで同じファイルを共有するとロック待ち（`busy_timeout` 500ms）で同期読み書きが遅くなるため避けてください
 
 ### in-flight dedup
 
@@ -159,7 +183,7 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 
 - **動作**: 先頭リクエストが origin にスクレイピング中、後続の同 URL リクエストは Promise を共有して待機。完了時に全 waiter が同じ結果を受け取る
 - **`inMemoryCache` とは独立**: dedup だけ有効・キャッシュ無効でも「並列の集中」は止まる。両方有効が推奨（最初の集中は dedup、後続の重複は LRU で吸収）
-- **キャッシュキー**: LRU キャッシュと同一（URL（フラグメント除去）+ `lang`）
+- **キャッシュキー**: LRU キャッシュと同一（トラッキングパラメータ除外・クエリソート・フラグメント除去済み URL + `lang`）
 - **エラー時**: 先頭リクエストの error が全 waiter に伝搬し、各 waiter が同じ `errorPayload` をレスポンスする
 - **`X-Cache: HIT-COALESCED`**: 並列待ちで取得したリクエストにこのヘッダが付き、dedup 効果を可視化できる
 - **完全に従来挙動に戻すには `inFlightDedup: false`**: dedup と LRU 両方を無効化したい場合は両方 `false` を明示
@@ -173,12 +197,12 @@ summaly のキャッシュ・流量制御は **4 段重ね** で考えるのが�
 
 異なる URL の並列数に上限はかけません（dedup は同 URL のみ）。Fastify 全体のリクエストキューイングは上位レイヤ（nginx の `limit_conn` 等）の責務です。
 
-経路優先システム俯瞰 (phase11.9 / 12.1 / 12.5 / 14)
+経路優先システム俯瞰
 ----------------------------------------------------------------
 
-URL 取得は **4 種類の経路** に整理され、サイト固有の bot 排除レイヤーに応じて適切な経路を選択します。各経路の詳細設定は後続の独立セクション ([UA リトライ](#bot-block-フォールバック-ua-リトライ-phase119) / [Proxy](#outbound-proxy-フォールバック-phase121) / [curl_cffi](#curl_cffi-tls-layer-bot-block-フォールバック-phase125) / [経路学習キャッシュ](#経路学習キャッシュ-phase14-step-1)) を参照してください。
+URL 取得は **基本 4 種類 + オプトインの `home_relay`（計 5 経路）** に整理され、サイト固有の bot 排除レイヤーに応じて **hedged race (champion / challenger 並列発火) + 経路学習キャッシュ** で適切な経路を自動選択します。さらに薄口 (`thin`) や条件を満たす取得エラー時には、後段フォールバックとして **Cloudflare Browser Run (`browser_render`、オプトイン)** も利用できます。各経路の詳細設定は後続の独立セクション ([UA / hedged race](#bot-block-フォールバック-ua--hedged-race-設定) / [Proxy](#outbound-proxy-cloudflare-workers) / [curl_cffi](#curl_cffi-tls-layer-bot-block-対策) / [自宅回線リレー](#自宅回線リレー-home_relayオプトイン) / [Browser Run](#cloudflare-browser-run-フォールバック-browser_renderオプトイン) / [経路学習キャッシュ](#経路学習キャッシュ)) を参照してください。
 
-### 4 経路の責務分担
+### 5 経路の責務分担
 
 | 経路 | 内部キー | 突破対象 | 設定セクション |
 |:--|:--|:--|:--|
@@ -186,113 +210,91 @@ URL 取得は **4 種類の経路** に整理され、サイト固有の bot 排
 | **SNS Preview Bot UA** | `fallback_ua` | `SummalyBot` 文字列を弾く WAF (`socket hang up` 等) | `[scraping.fallback]` |
 | **Proxy 経由** | `proxy` | datacenter IP block (Vultr Tokyo IP の amazon.co.jp 500 等) | `[scraping.proxy]` |
 | **curl_cffi** | `curl_cffi` | TLS / HTTP/2 layer の bot block (yodobashi 級 INTERNAL_ERROR) | `[scraping.curl_cffi]` |
+| **自宅回線リレー（オプトイン）** | `home_relay` | datacenter IP 全般 block (fail mode J: `nitori-net.jp` 等)。既定は Stage 2 フォールバック | `[scraping.home_relay]` |
 
-### Cascade fallback chain (cache miss 時の初回経路探索)
+### Hedged race (champion / challenger 並列発火)
 
-1. **Summaly UA** で取得 → 成功すれば終了
-2. 失敗カテゴリが `fallback_ua` の発火対象 (`bot_blocked` / `connection_dropped`) なら **SNS Preview Bot UA** でリトライ
-3. 失敗カテゴリが `proxy` の発火対象 (`origin_error` / `bot_blocked`) かつ `domains` allowlist 一致なら **Proxy 経由** でリトライ
-4. 失敗カテゴリが `curl_cffi` の発火対象 (`timeout` / `connection_dropped` / `bot_blocked`) かつ `domains` allowlist 一致なら **curl_cffi** でリトライ
+`scpaping()` は経路学習キャッシュ（または未学習時は `default`）から選んだ **champion 経路** をまず単独発火し、以下のいずれかで有効化されている残り全経路（**challenger**）を並列発火 (`Promise.any` 相当) します:
 
-各経路は `enabled = true` 時のみ有効で、`domains` allowlist (proxy / curl_cffi) または `categories` (fallback_ua) で発火条件を絞ります。
+1. champion がエラー終了（ただし 404 や SSRF 拒否など確定エラー時は challenger を発火せず即終了）
+2. champion が `hedgedThresholdMs`（デフォルト `5000` ms）以内に完了しない
+3. champion が HTTP 200 を返したが中身がスカスカ（thin HTML / JS challenge 等）
 
-### 経路学習キャッシュ (phase14)
+最初に有効なレスポンスを返した経路を採用して他経路は `AbortController` でキャンセルし、勝った経路をキャッシュへ即時昇格させます。全経路が失敗したホストは `hedgeSuppressTtlMs`（デフォルト `3600000` ms = 1 時間）の間 in-memory で記憶し、challenger fan-out を一時抑制します（champion は常時発火して復旧を検知）。ただし 404・410・非 HTML（`unsupported_type`）などの URL 単位の確定的な失敗を含む場合はホストを抑制しません。
 
-cascade fallback は初回発火コストが大きい (例: yodobashi に default UA で 20 秒タイムアウト → fallback_ua で 20 秒タイムアウト → proxy で失敗 → curl_cffi で初めて成功) ため、phase14 で **学習機構** を追加しました:
+> 旧バージョン (`< phase18`) の段階的 cascade と `domains` / `categories` allowlist は廃止されました。詳細は [DEPRECATED.md](../DEPRECATED.md) を参照してください。
+
+### 経路学習キャッシュの概要
 
 - 成功した経路を **`host` + `pathPrefix` (1〜2 段) 単位で JSONL 永続化**
-- 次回以降のリクエストは cache hit fast path で **学習済み経路を直接呼び出し**、cascade をスキップ
+- 次回以降のリクエストは学習済み経路を champion として最初に発火
 - リポ同梱の **bootstrap JSONL** (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、sqex → proxy 等) で初回コストもゼロ
 - N 連続失敗で entry 破棄 + bootstrap 値打ち消しマーカー JSONL append (サイト側仕様変更耐性)
-- **host レベル昇格 (phase20.4)**: pathKey がリンクごとに変わるサイト (redd.it 等の短縮 URL 型) では
-  pathPrefix 単位の学習が効かないため、**異なる pathKey で同じ非 default 経路が 3 回成功した時点で
-  host 全体のエントリに自動一般化**する。昇格閾値 (3) はコード側固定で TOML からは変更不可。
-  昇格エントリも通常エントリと同じ N 連続失敗 invalidate に乗る
+- **host レベル昇格**: pathKey がリンクごとに変わるサイト (redd.it 等の短縮 URL 型) では pathPrefix 単位の学習が効かないため、**異なる pathKey で同じ非 default 経路が 3 回成功した時点で host 全体のエントリに自動一般化**する（昇格閾値 `3` はコード側固定）。昇格エントリも通常エントリと同じ N 連続失敗 invalidate に乗る
 
-**経路選択の責務はすべて経路学習キャッシュ側に集約** されており、プラグインは extraction (例: `yodobashi` で `skipRedirectResolution = true` / `kakuyomu` で `__NEXT_DATA__` parse) の自在性専用に整理されています。旧 `forceCurlCffiFallback` / `forceProxyFallback` プラグインフラグからの移行は [DEPRECATED.md](../DEPRECATED.md#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) を参照。
+**経路選択の責務はすべて経路学習キャッシュ + hedged race 側に集約** されており、プラグインは extraction (例: `yodobashi` で `skipRedirectResolution = true` / `kakuyomu` で `__NEXT_DATA__` parse) の自在性専用に整理されています。旧 `forceCurlCffiFallback` / `forceProxyFallback` プラグインフラグからの移行は [DEPRECATED.md](../DEPRECATED.md#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) を参照。
 
-設定は `[scraping.strategy_cache]` で `enabled = true` (デフォルト)。詳細設定は [経路学習キャッシュ (phase14 Step 1)](#経路学習キャッシュ-phase14-step-1) を参照。
+設定は `[scraping.strategy_cache]` で `enabled = true` (デフォルト)。詳細設定は [経路学習キャッシュ](#経路学習キャッシュ) を参照。
 
-Bot block フォールバック UA リトライ (phase11.9)
+Bot block フォールバック UA / hedged race 設定
 ----------------------------------------------------------------
 
-`SummalyBot` 文字列を WAF が検知して TCP/TLS 確立後に HTTP 応答前で切断する（`socket hang up` シグニチャ）サイトに対して、別 UA で 1 回だけリトライする救援機構です。
+`SummalyBot` 文字列を WAF が検知して TCP/TLS 確立後に HTTP 応答前で切断する（`socket hang up` シグニチャ）サイトに対して、別 UA での取得経路 (`fallback_ua`) と hedged race のタイミング制御を設定します。
 
 ### デフォルト UA の複合化
 
-phase11.9 から **デフォルト UA は `Mozilla/5.0` プレフィックス付きの複合 UA** になりました:
+デフォルト UA は `Mozilla/5.0` プレフィックス付きの複合 UA です:
 
 ```
 Mozilla/5.0 (compatible; SummalyBot/<version>; +https://github.com/fruitriin/riin-summaly)
 ```
 
-これで「Mozilla プレフィックスを期待する WAF」は通るようになります。一方「`SummalyBot` 文字列を含むと弾く WAF」（`playing-games.com` 等で実証）には依然として届かないため、後述のフォールバック UA リトライで救援します。
+これで「Mozilla プレフィックスを期待する WAF」は通るようになります。一方「`SummalyBot` 文字列を含むと弾く WAF」（`playing-games.com` 等で実証）には依然として届かないため、`fallback_ua` 経路で救援します。
 
-### フォールバック UA リトライ
-
-`config.toml`:
+### 設定 (`config.toml`)
 
 ```toml
 [scraping.fallback]
 enabled = true
 userAgent = "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"
-categories = ["bot_blocked", "connection_dropped"]
+hedgedThresholdMs = 5000
+hedgeSuppressTtlMs = 3600000
 ```
 
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
-| `enabled` | フォールバックリトライを有効化 | `true`（セクションがあれば） |
-| `userAgent` | リトライ時の UA。`SummalyBot` 文字列を含まないものを指定する | （指定必須） |
-| `categories` | リトライ発火対象のエラーカテゴリ | `["bot_blocked", "connection_dropped"]` |
+| `enabled` | `fallback_ua` 経路を有効化 | `false`（セクション有効化時は `true`） |
+| `userAgent` | `fallback_ua` 経路で送る UA。`SummalyBot` 文字列を含まないものを指定する | `facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)` |
+| `hedgedThresholdMs` | champion がこの時間 (ms) 以内に応答しない場合に challenger を並列発火する閾値。`0` で即時並列発火 | `5000` |
+| `hedgeSuppressTtlMs` | 全経路が失敗したホストで challenger fan-out を一時抑制する TTL (ms)。`0` で抑制無効（404・410・非 HTML 等の URL 単位の確定的な失敗を含む場合は抑制対象外） | `3600000` (1 時間) |
 
-### 動作
-
-1. **1 回目**: 通常の UA（デフォルトは複合 UA）でリクエスト
-2. 失敗したら `categorizeError` でカテゴリ判定し、`categories` に含まれていれば
-3. **2 回目**: UA を `userAgent` に差し替えて再試行
-4. 2 回目も失敗したら **2 回目（最後）のエラー** を throw
-
-リトライ回数は常に最大 1 回（合計 2 回試行）。指数バックオフは入れません。
+> `categories` キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md))。また、プラグインが `pinnedUserAgent` を指定している URL では、誤った 200 ページ取得を防ぐため `fallback_ua` 経路は発火しません。
 
 ### `facebookexternalhit/1.1` を採用した理由
 
-`facebookexternalhit/1.1` を share link 公開しているサイトの多くが OGP 取得用途として明示的に許可しています（fb / Twitter / Discord / Slack 等の正規 bot UA）。一方で「`SummalyBot` 文字列で WAF が弾く」サイトの多くは、これら正規 bot UA を allow リストに入れていることが実証されました（`playing-games.com` で 200 を返す等）。
+`facebookexternalhit/1.1` は share link 公開しているサイトの多くが OGP 取得用途として明示的に許可しています（fb / Twitter / Discord / Slack 等の正規 bot UA）。一方で「`SummalyBot` 文字列で WAF が弾く」サイトの多くは、これら正規 bot UA を allow リストに入れていることが実証されました（`playing-games.com` で 200 を返す等）。
 
 倫理的に気になる場合は中立的な `Mozilla/5.0 (compatible; LinkPreviewBot/1.0)` 等に差し替え可能です（ただし WAF を通る保証は減る）。
 
-### IP block は救えない
-
-UA を切り替えても 100% の沈黙を返すサイト（`rawchili.com` 等、Linode 互いの IP レンジを丸ごと弾いているケース）は本機構の射程外です。専用プロキシ経由でのリトライは別 phase の検討課題。
-
 ### 観測
 
-`req.log` の pino 出力で `error.category` を見れば「フォールバックを試みる対象だったか」がわかります:
+`req.log` の pino 出力や迂回候補ログ (`parseFailureLogBlockedJsonlPath`) で `error.category` を見れば、全経路で救えなかった URL を抽出できます:
 
 ```bash
-# bot block / connection_dropped で失敗した URL（フォールバックで救えなかった分）を抽出
+# bot block / connection_dropped で失敗した URL を抽出
 sudo journalctl -u summaly -o cat | jq -c 'select(.err.category == "bot_blocked" or .err.category == "connection_dropped")'
 ```
 
-リトライで救えた分はログに出ません（成功扱いのため）。救援統計を取りたい場合は phase11.6（迂回候補ログ）で別 JSONL に書き出す設計を予定しています。
-
-Outbound proxy フォールバック (phase12.1)
+Outbound proxy (Cloudflare Workers)
 ----------------------------------------------------------------
 
-UA fallback (phase11.9) でも救えない **IP レピュテーション層の遮断** （Vultr Tokyo IP からの amazon.co.jp 等で UA に関わらず 500 が返る問題、[knowhow/outbound-ip-reputation.md](../docs/knowhow/outbound-ip-reputation.md)）に対し、Cloudflare Workers Free を outbound proxy として経由してリトライする救援機構です。
+UA fallback でも救えない **IP レピュテーション層の遮断** （Vultr Tokyo IP からの amazon.co.jp 等で UA に関わらず 500 が返る問題、[knowhow/outbound-ip-reputation.md](knowhow/outbound-ip-reputation.md)）に対し、Cloudflare Workers Free を outbound proxy 経路 (`proxy`) として利用する救援機構です。
 
 ### 実証データ
 
 - 対象: `https://www.amazon.co.jp/dp/B0C4LRBFX6` (Vultr 直叩きで 500)
 - CF Workers 経由: **HTTP 200 / 2.6 MB / 1.81 秒** ← フル商品ページ取得成功
-- 確認日: 2026-05-05 (Step 1.3 GO 判定)
-
-### 3 段リトライ構成
-
-```
-1. デフォルト UA で getResponse()
-2. 失敗 + UA レイヤで救えるカテゴリ → fallback UA で再試行 (phase11.9)
-3. それでも 5xx (origin_error) で失敗 + ドメインが proxy allowlist 一致 → CF Worker proxy 経由
-```
+- 確認日: 2026-05-05 (GO 判定)
 
 ### 設定 (`config.toml`)
 
@@ -301,24 +303,24 @@ UA fallback (phase11.9) でも救えない **IP レピュテーション層の�
 enabled = true
 url = "https://summaly-proxy.<your>.workers.dev"
 # secret は環境変数 SUMMALY_PROXY_SECRET 経由が推奨 (TOML 直書きを避ける)
-categories = ["origin_error", "bot_blocked"]
-domains = [
-  "amazon.co.jp", "amazon.com",       # Amazon 商品ページ
-  "amzn.asia", "amzn.to", "a.co",     # Amazon 短縮 URL (resolveRedirect 失敗時の fallback)
-]
 timeoutMs = 30000
 ```
 
-> ⚠️ **`domains` は Worker 側 `wrangler.toml` の `ALLOWED_DOMAINS` と同期して更新すること**。Worker 側でも独立に持っているので、片方だけ追加すると proxy 発火と実際の Worker 側許可で食い違って混乱する。
-
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
-| `enabled` | Proxy フォールバックを有効化 | `false` |
-| `url` | Worker のエンドポイント URL | （指定必須） |
-| `secret` | HMAC 共有シークレット。env `SUMMALY_PROXY_SECRET` が優先 | （指定必須、env 経由可） |
-| `categories` | リトライ発火対象のエラーカテゴリ。`bot_blocked` には Amazon の `200 + content-type 欠落` (= `Rejected by type filter undefined`) も含まれる | `["origin_error", "bot_blocked"]` |
-| `domains` | Proxy 対象ドメイン (suffix-match)。空配列禁止 | （指定必須） |
-| `timeoutMs` | Proxy リクエストのタイムアウト | `30000` |
+| `enabled` | Proxy 経路を有効化 | `false` |
+| `url` | Worker のエンドポイント URL (`http:` / `https:`) | （`enabled = true` 時必須） |
+| `secret` | HMAC 共有シークレット。env `SUMMALY_PROXY_SECRET` が優先 | （`enabled = true` 時必須、env 経由可） |
+| `timeoutMs` | Proxy リクエストのタイムアウト (ms) | `30000` |
+| `startupCheck` | 起動時に Worker の `GET /health` へ実疎通確認を行うか | `true` |
+
+起動時（`pnpm serve` / `bin/summaly-server.ts` のみ）に `enabled = true` かつ `startupCheck = true` の場合、`${url}/health` をタイムアウト 5 秒・リダイレクト追跡なしで `GET` します。
+
+- `200` かつ `{"service":"summaly-proxy"}`: 通過
+- `ENOTFOUND` / `ECONNREFUSED`、または `200` で `service` 不一致・非 JSON: 起動失敗（設定ミスの早期検出）
+- `404` / `403`（`/health` 未対応の旧 Worker の可能性）、タイムアウト、`5xx`、その他のネットワークエラー: stderr に警告を出して起動を継続
+
+> `categories` / `domains` キーおよび Worker 側の `ALLOWED_DOMAINS` は廃止されました (`config.toml` に残っていると起動時エラー、[DEPRECATED.md](../DEPRECATED.md))。hedged race では `enabled = true` かつ対象が `https:` の URL に対して自動で候補に入ります。
 
 ### Worker のデプロイ
 
@@ -350,7 +352,7 @@ pnpm dev
 # → サンプル URL 「Amazon JP (proxy 経由 — IP block 救援)」をクリックで自動 ON
 ```
 
-> ⚠️ dev サーバは `SUMMALY_ALLOW_PRIVATE_IP=true` をプロセス内で固定セットしています。proxy 機能を使う場合は **デフォルト `HOST=127.0.0.1` を変更しない** ことを推奨します。`HOST=0.0.0.0` で起動すると LAN 内の別ホストから `?proxy=1` 経由で Worker を叩かれる可能性があります（Worker 側 allowlist で守られていますが、二重防御として）。
+> ⚠️ dev サーバは `SUMMALY_ALLOW_PRIVATE_IP=true` をプロセス内で固定セットしています。proxy 機能を使う場合は **デフォルト `HOST=127.0.0.1` を変更しない** ことを推奨します。`HOST=0.0.0.0` で起動すると LAN 内の別ホストから `?proxy=1` 経由で Worker を叩かれる可能性があります。
 
 ### コスト・上限
 
@@ -362,37 +364,25 @@ pnpm dev
 
 オープンプロキシ化を防ぐため、以下を多層で適用:
 
-1. **HTTPS 限定** — Worker 側で `target.protocol !== 'https:'` は 403
+1. **HTTPS 限定（全リダイレクトホップ含む）** — `target.protocol !== 'https:'` は 403。リダイレクトも手動で最大 5 ホップまで追い、各ホップで `https:` を再検証
 2. **HMAC-SHA256 + 共有シークレット** — `target_url\ntimestamp` を署名 (Node std crypto と Worker Web Crypto API で相互運用)
 3. **タイムスタンプ窓 ±5 分** — replay 攻撃の有効期間を 5 分に限定
-4. **ドメイン allowlist (Worker 側)** — `wrangler.toml` の `ALLOWED_DOMAINS` env var
-5. **ドメイン allowlist (summaly 側)** — `[scraping.proxy].domains` で独立に持つ。両方で許可されないと通らない
-6. **受信ボディ上限** — Worker 側 5 MiB、summaly 側 `contentLengthLimit`
-7. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
-8. **redirect 後の allowlist 再検証** — Worker が `redirect: 'follow'` した最終 URL を再度 allowlist 照合
+4. **受信ボディ上限** — Worker 側 5 MiB (`MAX_BODY_BYTES`)、summaly 側 `contentLengthLimit`（ストリーミング中も中断）
+5. **定数時間比較** — HMAC 検証でタイミング攻撃を防ぐ
+6. **403 で詳細を返さない** — attacker に検証失敗理由を与えない（Worker ログのみ）
 
 ### 観測
 
-`req.log` の pino 出力で proxy 救援の成否を見れます (phase11.8 の機構を流用、`error.category === "origin_error"` のリクエストを追跡):
+`req.log` の pino 出力で proxy 救援でも救えなかったエラーを追跡できます:
 
 ```bash
-# proxy で救援できなかったケースを抽出 (proxy も失敗 or 設定無効)
-# followup #1 で bot_blocked も proxy 発火対象になったので両方見る
 sudo journalctl -u summaly -o cat | jq -c 'select(.err.category == "origin_error" or .err.category == "bot_blocked")'
 ```
 
-curl_cffi (TLS layer bot block) フォールバック (phase12.5)
+curl_cffi (TLS layer bot block 対策)
 ----------------------------------------------------------------
 
-proxy fallback でも救えない **TLS layer bot block** (yodobashi 級の HTTP/2 INTERNAL_ERROR / 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI を `child_process.spawn` で呼び出してリトライします。`curl_cffi` (libcurl-impersonate) で Chrome / Firefox / Safari の TLS フィンガープリント (JA3) を完全再現することで突破します。
-
-```text
-段階構造 (4 段目):
-1. デフォルト UA で取得
-2. 失敗 + UA レイヤで救えるカテゴリ → fallback UA (phase11.9)
-3. それでも origin_error/bot_blocked で失敗 + ドメイン allowlist 一致 → CF Worker proxy (phase12.1)
-4. それでも timeout/connection_dropped/bot_blocked + curl_cffi domain 一致 → curl_cffi 経由 (phase12.5)
-```
+proxy 経路でも救えない **TLS layer bot block** (yodobashi 級の HTTP/2 INTERNAL_ERROR / 即時切断) に対し、`tools/curl-cffi-fetcher/` の Python CLI を `child_process.spawn` で呼び出す取得経路 (`curl_cffi`) です。`curl_cffi` (libcurl-impersonate) で Chrome / Firefox / Safari の TLS フィンガープリント (JA3) を完全再現することで突破します。
 
 ### 設定 (`config.toml`)
 
@@ -402,24 +392,25 @@ enabled = true
 projectDir = "/path/to/summaly/tools/curl-cffi-fetcher"   # 絶対パス推奨
 uvPath = "uv"                                             # PATH 上の `uv` を使う場合は省略可
 impersonate = "chrome120"                                 # firefox120 / safari17_0 等も可
-categories = ["timeout", "connection_dropped", "bot_blocked"]
-domains = ["yodobashi.com"]                               # 必須。任意 URL ブラウザ偽装の悪用防止
 timeoutMs = 30000
 ```
 
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
-| `enabled` | curl_cffi フォールバックを有効化 | `false` |
-| `projectDir` | `tools/curl-cffi-fetcher/` のパス (絶対 or cwd 相対) | （指定必須） |
+| `enabled` | `curl_cffi` 経路を有効化 | `false` |
+| `projectDir` | `tools/curl-cffi-fetcher/` のパス (絶対 or cwd 相対) | （`daemonUrl` / `socketPath` 未指定かつ `enabled = true` 時必須） |
 | `uvPath` | `uv` バイナリの場所。PATH 上にあれば `'uv'` でよい | `"uv"` |
-| `impersonate` | 偽装する TLS フィンガープリント (`chrome120` / `firefox120` / `safari17_0` 等) | `"chrome120"` |
-| `categories` | リトライ発火対象のエラーカテゴリ | `["timeout", "connection_dropped", "bot_blocked"]` |
-| `domains` | 許可ドメイン (suffix-match)。空配列禁止。任意 URL を ブラウザ偽装で叩けるツールを scraping bridge として晒さないための allowlist | （指定必須） |
-| `timeoutMs` | spawn 起動 + curl_cffi 完走の合計タイムアウト | `30000` |
+| `impersonate` | 偽装する TLS フィンガープリント (`chrome` / `firefox135` / `safari18_0` 等) | `"chrome"` |
+| `timeoutMs` | spawn 起動またはデーモン往復の合計タイムアウト (ms) | `30000` |
+| `daemonUrl` | 常駐デーモン (`uv run fetch-daemon`) の loopback HTTP URL（`http:` かつ `127.0.0.0/8` / `::1` / `localhost` のみ。TLS 非対応のため `https:` 不可、`socketPath` と排他） | （省略時は従来の `spawn`） |
+| `socketPath` | 常駐デーモンの Unix ドメインソケットパス（`daemonUrl` と排他、`:` を含められない。内部で got の `http://unix:<path>:/fetch` へ変換） | （省略時は従来の `spawn`） |
+| `daemonSecret` | デーモン v2 HMAC-SHA256 シークレット。env `SUMMALY_CURL_CFFI_SECRET` が優先（デーモン側は `SUMMALY_DAEMON_SECRET`） | （任意） |
+
+> `categories` / `domains` キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md))。hedged race では `enabled = true` かつ対象が `https:` の URL に対して自動で候補に入ります。
 
 ### Production 環境への配備
 
-production server に Python パッケージマネージャ `uv` を別途インストールし、`tools/curl-cffi-fetcher/` で `uv sync` を実行しておく必要があります。npm の build/publish 対象には含まれていません (`package.json` `files: ["built", "LICENSE"]` で除外)。
+production server に Python パッケージマネージャ `uv` を別途インストールし、`tools/curl-cffi-fetcher/` で `uv sync` を実行しておく必要があります。npm の build/publish 対象には含まれていません (`package.json` `files: ["built", "data", "LICENSE"]` で除外)。
 
 ```bash
 # uv のインストール (推奨: 公式 stand-alone installer)
@@ -431,20 +422,144 @@ uv sync
 # `uv run fetch https://www.yodobashi.com/product/100000001003176109/` で動作確認
 ```
 
+常駐デーモンモードを使う場合は `docs/deploy-examples/summaly-curl-cffi.service.example` を参考に `uv run fetch-daemon --unix-socket /run/summaly/curl-cffi.sock` を起動します（`SUMMALY_DAEMON_SECRET` を設定すると v2 HMAC-SHA256 + 5 分窓 nonce リプレイ防止が必須になります）。**loopback 以外の `--host` にバインドする場合は `SUMMALY_DAEMON_SECRET` が必須**で、未設定なら起動を拒否します（loopback TCP で未設定の場合は警告を 1 回出力）。デーモン設定時は起動時に `GET /health` で疎通確認を行います。
+
 ### セキュリティ
 
 - **`spawn` を `shell: false` (デフォルト) で呼ぶ** ため shell injection の経路は無い
-- **URL は `https:` 限定** (二重防御で wrapper 側でも検証)
-- **ドメイン allowlist 必須**。任意 URL をブラウザ偽装で叩く悪用を防ぐ
-- **子プロセス timeout** で SIGKILL 強制終了 (`timeoutMs`)
+- **URL は `https:` 限定**（Node ラッパーと Python 側で二重検証、リダイレクトの各ホップも `https:` を検証）
+- **SSRF ガード (`assert_public_ip`) + `CURLOPT_RESOLVE` IP 固定** — Python 側で各リダイレクトホップの解決先 IP を検証し、`CurlOpt.RESOLVE` で検証済み IP を接続先へ固定（DNS rebinding TOCTOU を防止）。HTTP/2 固有エラー（curl 92 等）時は残りタイムアウト内で 1 回だけ HTTP/1.1 へ自動フォールバック
+- **デーモン認証 (v2 HMAC-SHA256 + nonce)** — `POST /fetch` の `${method}\n${path}\n${ts}\n${nonce}\n${sha256Hex(rawBody)}` を定数時間比較し、±5 分窓・使用済み nonce を 403 拒否（UDS は `chmod 600`）
+- **ストリーミングサイズ上限 + 子プロセスグループ強制終了** — 受信中に `max_bytes` を超過したら即時中断、`timeoutMs` / abort 時は spawn 経路でプロセスグループごと `SIGKILL`、デーモン経路でリクエスト abort
 - 詳細は `tools/curl-cffi-fetcher/README.md` 参照
 
-経路学習キャッシュ (phase14 Step 1)
+自宅回線リレー (`home_relay`、オプトイン)
 ----------------------------------------------------------------
 
-ドメイン (host + path prefix 1〜2 段) ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi`) を学習し、JSONL で永続化する仕組みです。次回以降のリクエストでは学習した経路を第一選択肢として使うことで「初回 default UA で 20 秒空回り → fallback で成功」のような時間損失を回避します。
+datacenter IP 全般を拒否するサイト（fail mode J: `nitori-net.jp` 等）を、運用者自身の自宅マシン上で動かした `fetch-daemon --home-relay` 経由で取得するオプトイン経路です。`enabled = false` がデフォルトで、未利用環境では起動チェック・実行時ともに影響しません。
 
-- `scpaping()` に統合済: cache hit fast path → cache miss cascade tracking → Summary 層 thin 判定 → N 連続失敗で entry 破棄
+### 設定 (`config.toml`)
+
+```toml
+[scraping.home_relay]
+enabled = true
+url = "https://home-relay.example.com"   # または http://100.64.x.y:8788 / http://<host>.ts.net:8788
+# secret は環境変数 SUMMALY_HOME_RELAY_SECRET 経由が推奨
+timeoutMs = 30000
+impersonate = "chrome"
+onlyOnFallback = true
+```
+
+| 設定キー | 説明 | デフォルト |
+|:--|:--|:--|
+| `enabled` | `home_relay` 経路を有効化 | `false` |
+| `url` | 自宅リレーの URL。**`https:` または Tailscale 範囲（`100.64.0.0/10` / `*.ts.net`）の `http:` のみ許可**（HMAC は本文を暗号化しないため平文インターネット経路を拒否）。`*.ts.net` は summaly 側で Tailscale MagicDNS による名前解決ができる前提 | （`enabled = true` 時必須） |
+| `secret` | v2 HMAC-SHA256 共有シークレット。env `SUMMALY_HOME_RELAY_SECRET` が優先 | （`enabled = true` 時必須、env 経由可） |
+| `timeoutMs` | リクエスト全体のタイムアウト (ms) | `30000` |
+| `impersonate` | 偽装する TLS フィンガープリント | `"chrome"` |
+| `onlyOnFallback` | `true` なら他経路全滅時（404/410/SSRF 等の確定エラーを除く）のみ Stage 2 で発火し、経路学習キャッシュに記録しない（自宅回線の常用化を防止） | `true` |
+
+### 自宅側セットアップ（Tailscale / Cloudflare Tunnel）
+
+1. 自宅マシンで `cd tools/curl-cffi-fetcher && uv sync` を実行
+2. v2 HMAC シークレットを生成し、`SUMMALY_HOME_RELAY_SECRET` に設定して、**WAN IPv4 ヘアピン保護（`--deny-cidrs` または `--wan-ip-url`）を必ず指定して** `--home-relay` 付きで起動:
+   ```bash
+   export SUMMALY_HOME_RELAY_SECRET="$(openssl rand -hex 32)"
+   # 例: 静的 CIDR (自宅 WAN IP と ISP 委譲 IPv6 プレフィックス全体) を指定して起動
+   uv run --no-sync fetch-daemon --home-relay \
+     --deny-cidrs "<WAN_IP>/32,<DELEGATED_IPV6_PREFIX>/56" \
+     --host 127.0.0.1 --port 8788
+   # 例: 動的 WAN IP 環境でオプトインの HTTPS 検出を併用する場合
+   uv run --no-sync fetch-daemon --home-relay \
+     --wan-ip-url "https://<your-wan-ip-endpoint>/" \
+     --host 127.0.0.1 --port 8788
+   ```
+   > **必須**: 一般的な NAT 環境では NIC が private IPv4 しか持たないため、`--deny-cidrs` も `--wan-ip-url` も無い状態での `--home-relay` 起動は拒否されます（明示的に `--allow-no-wan-protection` を付けた場合のみ警告付きで起動）。
+   > **IPv6 `/56` / `/60` 委譲環境**: ローカル NIC の自動検出は既定で `/64` 単位です。ISP から `/56` や `/60` を委譲されている環境では別サブネットの自宅機器へ到達し得るため、`--deny-cidrs` または `--ipv6-prefix-len` で委譲プレフィックス全体を指定してください。起動時に `active deny networks` が stderr に出力されるので、意図どおりか必ず確認してください。
+3. `--home-relay` は以下を自動有効化します（安全設定を弱める `--ipv6-prefix-len > 64` / `--rate-limit-per-min 0` / `--max-concurrency > 16` は起動拒否）:
+   - `--strict-public-ip`: `SUMMALY_ALLOW_PRIVATE_IP` を常に無視し、`assert_public_ip`（NAT64 `64:ff9b::/96` 埋め込み IPv4 展開含む）+ `CURLOPT_RESOLVE` 固定を強制
+   - `--require-auth`: loopback / UDS でも `SUMMALY_HOME_RELAY_SECRET`（または `SUMMALY_DAEMON_SECRET`）未設定なら起動拒否
+   - `--deny-local-nic`: 外部サービスへ問い合わせず OS 情報から自ホストのグローバル IPv4 / IPv6 プレフィックス（既定 `/64`）を非ブロッキングで定期検出し、失敗や 0 件低下時は前回値を保持して警告
+   - 同時実行上限 `4`（上限 `16`）・レート制限 `60 req/min`（`1` 以上必須、超過時 HTTP `429`）
+4. `--wan-ip-url`（既定無効、5 分ごとに環境変数プロキシ無効で再検出）と静的 `--deny-cidrs`（環境変数 `SUMMALY_DENY_CIDRS` も可）は併用できます。
+5. **閉域接続のつなぎ込み例**:
+   - **Cloudflare Tunnel（`https:`）**: デーモンは `--host 127.0.0.1 --port 8788` のまま待ち受け、`cloudflared` の ingress で `https://home-relay.<your-domain>.com` → `http://127.0.0.1:8788` に転送します。
+   - **Tailscale（`100.64.0.0/10` / `*.ts.net`）**: 自宅マシンの Tailscale IP に bind（例: `--host 100.64.x.y --port 8788`）するか、`tailscale serve` で `http://127.0.0.1:8788` を公開し、summaly 側 `url` に `http://100.64.x.y:8788` または `http://<host>.ts.net:8788`（MagicDNS 前提）を指定します。
+6. **疎通確認と常駐化**:
+   - 起動時に stderr へ出る `active deny networks` に、自宅 WAN IP・委譲 IPv6 プレフィックスが含まれていることを確認します。
+   - 疎通確認: `curl -sS http://127.0.0.1:8788/health`（またはトンネル経由の URL + `/health`）で `200` が返ること、および summaly 起動時ヘルスチェックが通ることを確認します。
+   - systemd 常駐ユニットの参考例: [docs/deploy-examples/summaly-home-relay.service.example](deploy-examples/summaly-home-relay.service.example)
+7. `nitori` プラグインは `home_relay` が有効な場合、`onlyOnFallback` の設定にかかわらず**毎回 `home_relay` 経由で** OCC API を呼び出します（`curl_cffi` と両方有効時は `home_relay` を優先）。
+
+Cloudflare Browser Run フォールバック (`browser_render`、オプトイン)
+----------------------------------------------------------------
+
+SPA のように初期 HTML へ OGP を含めないページ（汎用パスで `isThinSummary()` 判定になった URL）および条件を満たす取得エラーで終わった URL に対してのみ、独立 Worker (`tools/cf-browser-worker/`) の Cloudflare Browser Run `quickAction("content")` でメタデータ HTML を取得し、`parseGeneral()` に再投入するオプトイン経路です。既定は `enabled = false` で、未設定環境の挙動に一切影響しません。
+
+```toml
+[scraping.browser_render]
+enabled = true
+url = "https://summaly-browser.<your>.workers.dev"
+# secret は環境変数 SUMMALY_BROWSER_RENDER_SECRET 経由を推奨
+timeoutMs = 15000
+dailyBrowserSeconds = 480
+fetchErrorDailyBrowserSeconds = 180
+```
+
+| 設定キー | 説明 | デフォルト |
+|:--|:--|:--|
+| `enabled` | Browser Run フォールバックを有効化 | `false` |
+| `url` | Worker のオリジン URL（`https:` 必須、パス・クエリ・フラグメント・userinfo・プライベート IP 不可） | 必須 |
+| `secret` | HMAC 共有シークレット（環境変数 `SUMMALY_BROWSER_RENDER_SECRET` 優先） | 必須 |
+| `timeoutMs` | ジョブ全体（DNS 解決 + Worker 通信）のタイムアウト（ミリ秒、正整数） | `15000` |
+| `dailyBrowserSeconds` | UTC 日ごとのブラウザ実行時間上限（秒、正整数。Free 枠 600 秒の 80%） | `480` |
+| `fetchErrorDailyBrowserSeconds` | 取得エラー起因の描画の UTC 日次上限（秒、0 以上の整数。`0` で無効、`dailyBrowserSeconds` 以下） | `180` |
+
+### 発火条件・保護機構
+
+- **発火するとき**: 次のどちらかのときだけ発火します。
+  - プラグインに一致しない URL で、汎用パスの結果を `isThinSummary()` が薄口と判定したとき（1 回目から発火）
+  - プラグインに一致しない URL、または `browserRenderOnFetchError: true` を宣言したプラグインの URL で、全経路（プラグインの取得）が取得エラーで終わり、確定的な失敗（`404`・`410`・SSRF 拒否・非対応の型など）が含まれず、最頻値の種別（同数はすべて）が許可リスト（`bot_blocked`・`timeout`・`connection_dropped`、`429` は除外）に一致したとき。未救済ホストは 1 回目の失敗時刻（`first_error_at`、7 日失効）から 10 分以上空いた 2 回目以降のみ描画し、一度救済できたホストは次から 1 回目でも描画します（`browserRenderOnFetchError: true` を宣言したプラグインの URL は、救えることを確かめてあるので最初から 1 回目で描画します）。description・サムネイル・player のどれかが取れた場合だけ救援結果とし、title だけの結果（bot block のページなど）は採用しません
+- **直行**: 取得エラーのあとの描画で `2` 回続けて救えたホストは、通常の経路（プラグインまたは汎用パス）のタイムアウトを待たずに Browser Run に直行します（`trigger: "direct"`、取得エラー側の予算を使い、経路学習キャッシュには記録しません）。
+  - 直行の描画が見送り・失敗（予算切れ・Worker の 429・障害・待ち時間切れなど）のときは、その要求だけ通常の経路に戻り、同じ要求で 2 回目の描画はしません。描画しても救えなかったときはネガティブキャッシュに入れて直行をやめます（Worker の `502` などの失敗も、取得エラー側と同じく段階的 TTL で外して直行をやめます）
+  - 通常の経路が薄口でない結果を返したら、続けて救えた回数を 0 に戻して直行をやめます。thin のあとの描画で救えた回数は数えません
+  - 直行中でも、`24` 時間ごとに 1 件だけ通常の経路を先に試します（`probe: true`）。成功すれば直行をやめ（`reason: "normal_path_recovered"` の行が出ます）、取得エラーならそのまま取得エラーのあとの描画に進み、救えれば直行を続けます
+- **予算の分離**: 取得エラー起因の描画（直行を含む）は `fetchErrorDailyBrowserSeconds` に達したら止まり、`thin` 起因は全体上限 `dailyBrowserSeconds` まで引き続き使えます。
+- **直列化 + 同一ホスト排他 + 待ち上限 + in-flight 共有**: Free プランのレート制限（1 req/10s）に合わせ、全呼び出しを直列化（最大待機 `3` 件・キュー待ち上限 `3` 秒）し、同一ホストの別 URL は先行描画の解析・判定完了まで待機させます（救えなかったホストへの連続描画を防止）。同一 URL の並列リクエストは排他より前で 1 本化します。ジョブ全体（DNS タイムアウト `2` 秒を含む）は `timeoutMs` を超えません。
+- **ネガティブキャッシュ**: 描画しても救えなかった host は、救えなかった回数に応じて `1` 日 → `4` 日 → `16` 日 → `30` 日（上限）スキップします。取得エラーのあとの描画と直行で救えなかったときは、WAF が一時的にチャレンジ画面などを返すことがあるため、最初だけ `1` 時間にします（`1` 時間 → `1` 日 → `4` 日 → `16` 日 → `30` 日）。救えたら回数を消して救済済み時刻（`rescued_at`）を残します。Worker 側の失敗（`502`・`403`・タイムアウト・不正 `final_url` 等）が発生した host は `10` 分間スキップします（`429 rate_limited` は除外）。
+- **ネガティブキャッシュの永続化**: `[summaly.cache].sqlitePath` を設定していると、救えなかった host と回数・`first_error_at`・`rescued_at`・直行の状態（`rescue_streak`・`direct_since`・`normal_probe_at`）を同じ SQLite ファイル（テーブル `browser_render_negative_v3`）に保存し、再起動後も引き継ぎます（旧 `v1`・`v2` テーブルは起動時に自動移行して削除します。古い summaly に戻すと、空のテーブルから始まります）。未設定ならメモリ上だけで、再起動で消えます。Worker の失敗による `10` 分のスキップは保存しません。
+- **コストの目安**: Free プランは 10 分/日（UTC 0 時リセット）、Paid プランは月 10 時間込み・超過 `$0.09`/時間です（2026-12 時点）。Paid プランで使うときは再起動後も除外が効くよう SQLite 設定を推奨します。
+- **429 の静かなスキップ**: Worker は `daily_limit_exceeded`（当日 UTC 終了まで停止）と `rate_limited`（短時間クールダウン。分類に迷う上流 `429` は安全にこちらへ倒す）を応答本文で区別して返し、summaly 側は元の結果を維持します。
+- **デバッグログ**: `NODE_DEBUG=summaly:browser-render` を設定すると、失敗理由・HTTP ステータス・`error` 種別（secret や署名は含まない）が出力されます。
+- **本番の info ログ（Fastify モード）**: Browser Run の判定に入った要求（`thin`、取得エラーで描画対象になった要求、直行した要求、直行中に通常の経路を試して成功した要求）ごとに、`msg: "browser render"` の info ログが 1 行出ます（判定に入らなかった要求や無効時は出ません）。
+  - フィールド: `url`（`sanitizeUrlForLog` でクエリ・fragment・認証情報を除去）、`browser_render`（`trigger`: `thin` / `fetch_error` / `direct`、`outcome`: 下表、`reason`: `failed` / `skipped` / `unrescuable` 時、`status`・`browser_ms`: 描画時、`error`: 下記参照、`shared: true`: 同一 URL の重複排除で結果を共有した要求のみ、`plugin`: 一致したプラグイン名（一致なし・名前のない外部プラグインでは出ない）、`probe: true`: 直行中に通常の経路を先に試した要求のみ、`head`: `unrescuable` のときだけ、Worker が返した head のバイト数 `bytes`・`<title>` の先頭 80 文字 `title`・あった og タグ `og`（`title` / `description` / `image`））。secret・署名・`head_html` 本体は含みません。
+  - `outcome` の意味: `rescued`（描画して救えた）/ `unrescuable`（描画したが救えなかった）/ `failed`（Worker へ要求を送ったが失敗した。Worker の 429 も含む）/ `skipped`（Worker を呼ぶ前に見送った）
+  - `error` 欄の意味: `reason` によって異なります。Worker の失敗（`http_error` / `daily_limit_exceeded` / `rate_limited`）では Worker が返したコード、`skipped_before_execute` では実行直前再判定で見送った理由（`negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget`）が入ります。
+  - 主な理由（`reason`）: `negative_host` / `rate_limited` / `daily_budget` / `fetch_error_budget` / `fetch_error_first` / `fetch_error_interval` / `host_lock_wait_timeout` / `queue_full` / `queue_wait_timeout` / `skipped_before_execute` / `job_timeout` / `dns_timeout` / `dns_rejected` / `http_error` / `request_error` / `daily_limit_exceeded` / `final_url_rejected` / `missing_head_html` / `invalid_json` / `response_too_large` / `invalid_target_url` / `invalid_host` / `unexpected_error` / `normal_path_recovered` / `unknown`
+  - `unrescuable` の理由: `empty_head`（head が空）/ `parse_failed`（解析で例外）/ `no_summary`（結果なし）/ `thin_result`（title だけなど薄い結果）/ `no_rich_content`（取得エラー側で description・サムネイル・player のどれもない）
+  - 取得エラーのあとの描画と直行では、元のホストが弾いている前提で、favicon の HEAD と oEmbed の取得を元のホストへ送りません（宣言された favicon は検証せずに使います）
+
+```bash
+# 結果別件数
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | .browser_render.outcome' | sort | uniq -c | sort -rn
+
+# Worker を呼んだ回数（共有行を除く）
+sudo journalctl -u summaly -o cat | jq -c 'select(.browser_render and .browser_render.outcome != "skipped" and (.browser_render.shared | not))' | wc -l
+
+# 見送り・失敗理由別件数
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | .browser_render.reason // empty' | sort | uniq -c | sort -rn
+
+# trigger・プラグイン別の結果
+sudo journalctl -u summaly -o cat | jq -r 'select(.browser_render) | [.browser_render.trigger, (.browser_render.plugin // "-"), .browser_render.outcome] | @tsv' | sort | uniq -c | sort -rn
+```
+- **Worker のデプロイ手順**: [tools/cf-browser-worker/README.md](../tools/cf-browser-worker/README.md) を参照してください。
+
+経路学習キャッシュ
+----------------------------------------------------------------
+
+ドメイン (host + path prefix 1〜2 段) ごとに「成功した取得経路」(`default` / `fallback_ua` / `proxy` / `curl_cffi` / `home_relay`) を学習し、JSONL で永続化する仕組みです。次回以降のリクエストでは学習した経路を champion として最初に発火することで無駄な待ち時間・失敗を回避します。
+
+- `scpaping()` に統合済: 学習済み経路を champion 選択 → hedged race 結果の即時記録 → Summary 層 thin 判定 → N 連続失敗で entry 破棄 → 3 つの異なる pathKey で成功したら host レベル昇格
 - Fastify モードでは `[scraping.strategy_cache] enabled = true` (デフォルト) で自動インスタンス化
 - リポ同梱 bootstrap (`data/domain-strategy-bootstrap.jsonl`、yodobashi → curl_cffi、sqex → proxy、amazon co.jp/com の dp/gp → proxy) で新規環境でも初日から最適化された経路で動く
 - yodobashi / sqex プラグインは bootstrap エントリ + extraction-only 整理済み (旧 `forceX` フラグからの移行は [DEPRECATED.md](../DEPRECATED.md#forcecurlcffifallback--forceproxyfallback-プラグインフラグ-phase14-step-4-で廃止) 参照)
@@ -464,22 +579,22 @@ compactionThreshold = 1000
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
 | `enabled` | 経路学習キャッシュを有効化 | `true` |
-| `bootstrapPath` | リポ同梱の初期 JSONL パス (yodobashi → curl_cffi 等の bootstrap 値) | 省略時は npm 同梱の `data/domain-strategy-bootstrap.jsonl` を自動解決してロード (Step 3) |
+| `bootstrapPath` | リポ同梱の初期 JSONL パス (yodobashi → curl_cffi 等の bootstrap 値) | 省略時は npm 同梱の `data/domain-strategy-bootstrap.jsonl` を自動解決してロード |
 | `runtimePath` | 学習結果の永続化先 JSONL。`fs.appendFileSync` で 1 行ずつ追記 | （省略時は永続化なし、in-memory のみ） |
 | `maxEntries` | in-memory LRU の上限エントリ数 | `5000` |
 | `consecutiveFailureThreshold` | N 連続失敗でエントリ破棄 | `3` |
-| `compactionThreshold` | runtime JSONL 累積行数がこれを超えたら BG で全件書き換え | `1000` |
+| `compactionThreshold` | 前回 compaction からの追記回数がこの値に達したら全件書き換え | `1000` |
 
 ### 永続化ファイルの取り扱い
 
 - `runtimePath` には **学習履歴** (どのサイトをよく見ているか) が含まれるため、ファイルパーミッション 600 を推奨
-- bootstrap (リポ同梱で横断共有) と runtime (環境固有) を分離する設計。bootstrap は `data/domain-strategy-bootstrap.jsonl` に集約予定 (Step 3 で配備)
+- bootstrap (`data/domain-strategy-bootstrap.jsonl`、リポ同梱で横断共有) と runtime (環境固有) を分離する設計
 - 連続失敗で破棄されたエントリは「閾値到達状態」を JSONL に append する形で記録。次回起動時のロードで bootstrap の値があっても「破棄済み」として打ち消す
 
-`/embed` エンドポイント (phase13.1)
+`/embed` エンドポイント
 ----------------------------------------------------------------
 
-プレイヤー iframe として読まれる **JS なし HTML+CSS** を返すエンドポイント。Misskey の URL preview の player iframe で表示される前提。`renderEmbed` を実装したプラグイン (現状 `syosetu` / `kakuyomu`) が対象 URL に対して当該 HTML を返す。
+プレイヤー iframe として読まれる **JS なし HTML+CSS** を返すエンドポイント。Misskey の URL preview の player iframe で表示される前提。`renderEmbed` を実装したプラグイン（`syosetu` / `kakuyomu` / `dmm` / `dlsite` / `iwara` / `komiflo` / `nijie` / `google-drive`）が対象 URL に対して当該 HTML を返す。
 
 ### 設定 (`config.toml`)
 
@@ -500,7 +615,7 @@ frameAncestors = ["https://misskey.example.com"]   # 商用は明示制限推奨
 
 ### CSP / セキュリティ設計
 
-`/embed` レスポンスは以下の固定ヘッダ構成で防御:
+`/embed` レスポンスは以下の固定ヘッダ構成で防御（`google-drive` 等の一部プラグインは `cspDirectives` で `frame-src https://drive.google.com` 等を最小限追加）:
 
 ```
 Content-Security-Policy: default-src 'none'; img-src https:; style-src 'unsafe-inline'; font-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors <config>
@@ -530,7 +645,7 @@ Cache-Control: public, max-age=600
 - アスペクト比は `padding: height/width * 100%` で計算される (絶対値ではなく **比率**)
 - `transformPlayerUrl` が `autoplay=1` / `auto_play=1` を勝手に追加するため、`/embed` は未知クエリを静かに無視する設計
 
-パース失敗ドメインのログ蓄積 (phase10.1)
+パース失敗ドメインのログ蓄積
 ----------------------------------------------------------------
 
 `parseFailureLog: true` で「**汎用パスでスカスカ（OG/Twitter Card/`<title>` のいずれも取れず）になった URL**」をホスト + パス先頭 1〜2 セグメント単位で集約してプロセス内に保持します。**プラグイン化候補のドメイン発見器** として運用する想定です。
@@ -540,7 +655,10 @@ Cache-Control: public, max-age=600
 parseFailureLog = true
 parseFailureLogMaxGroups = 1000
 parseFailureLogSamplesPerGroup = 5
+# JSONL パスは両方とも省略するとデフォルトパス (./data/parse-failures*.jsonl) が使われる。
+# 明示指定する場合は parseFailureLogJsonlPath と parseFailureLogBlockedJsonlPath を必ずペアで指定する。
 parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
+parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 ```
 
 | 設定キー | 説明 | デフォルト |
@@ -548,8 +666,10 @@ parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
 | `parseFailureLog` | 集約を有効化 | `false` |
 | `parseFailureLogMaxGroups` | グループ数上限（超過時 LRU 風に最古から削除） | `1000` |
 | `parseFailureLogSamplesPerGroup` | 1 グループあたりの直近サンプル数 | `5` |
+| `parseFailureLogJsonlPath` | プラグイン候補 JSONL パス（`BlockedJsonlPath` とペア指定） | `./data/parse-failures.jsonl` |
+| `parseFailureLogBlockedJsonlPath` | 迂回候補 JSONL パス（`JsonlPath` とペア指定） | `./data/parse-failures-blocked.jsonl` |
 
-> 集約データの参照は `parseFailureLogJsonlPath` で書き出される JSONL ファイル経由のみ。旧 `/__diagnostics/parse-failures` HTTP エンドポイントの廃止理由 (プライバシーリスク恒久排除) と移行手順は [DEPRECATED.md](../DEPRECATED.md#__diagnosticsparse-failures-http-エンドポイント-phase115-で廃止) を参照。旧 `parseFailureLogEndpoint` TOML キーは smol-toml の挙動で **silent ignore されるため、`config.toml` に残っていても起動失敗しません**。
+> 集約データの参照は JSONL ファイル経由のみ。旧 `/__diagnostics/parse-failures` HTTP エンドポイントおよび `parseFailureLogEndpoint` TOML キーは廃止されており、`config.toml` に残っていると起動時エラーになります ([DEPRECATED.md](../DEPRECATED.md#__diagnosticsparse-failures-http-エンドポイント-phase115-で廃止))。
 
 ### 「絶対失敗する類型」は自動除外
 
@@ -581,12 +701,14 @@ parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
 parseFailureLog = true
 parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
 parseFailureLogJsonlMaxBytes = 10485760   # 10 MiB（デフォルト）
+parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
+parseFailureLogBlockedJsonlMaxBytes = 10485760   # 10 MiB（デフォルト）
 ```
 
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
-| `parseFailureLogJsonlPath` | 永続化先 JSONL パス | `undefined`（永続化なし） |
-| `parseFailureLogJsonlMaxBytes` | これを超えたら以降の append を停止（**ローテーションはしない**） | `10485760`（10 MiB） |
+| `parseFailureLogJsonlPath` | 永続化先 JSONL パス（`parseFailureLogBlockedJsonlPath` とペア指定） | `./data/parse-failures.jsonl` |
+| `parseFailureLogJsonlMaxBytes` | これを超えたら以降の append を停止（**ローテーションはしない**、超過時に 1 度だけ stderr 警告） | `10485760`（10 MiB） |
 
 挙動:
 - `record()` 1 回ごとに `{"key":"...","url":"...","ts":...,"reason":"thin|throw","errorMessage":"..."}` を 1 行 append
@@ -636,8 +758,8 @@ parseFailureLogBlockedJsonlMaxBytes = 10485760  # 10 MiB（デフォルト）
 
 | 設定キー | 説明 | デフォルト |
 |:--|:--|:--|
-| `parseFailureLogBlockedJsonlPath` | 迂回候補 JSONL パス | `undefined`（永続化なし） |
-| `parseFailureLogBlockedJsonlMaxBytes` | 迂回候補 JSONL の cap | `10485760`（10 MiB） |
+| `parseFailureLogBlockedJsonlPath` | 迂回候補 JSONL パス（`parseFailureLogJsonlPath` とペア指定） | `./data/parse-failures-blocked.jsonl` |
+| `parseFailureLogBlockedJsonlMaxBytes` | 迂回候補 JSONL の cap（超過時に 1 度だけ stderr 警告） | `10485760`（10 MiB） |
 
 各行に `category` (`SummalyErrorCategory`) と `errorName` が含まれるため、jq で細分フィルタが可能:
 
@@ -700,7 +822,7 @@ $ curl https://summaly.example.com/v
 - 監視ツール (uptime check 等) でサーバ生存確認 + バージョン記録
 - 開発時に「dev サーバが古いままじゃないか」のサニティチェック
 
-エラーレスポンスのカテゴリ (phase11.2)
+エラーレスポンスのカテゴリ
 ----------------------------------------------------------------
 
 Fastify モードで `summaly()` が throw した場合、500 ステータス + JSON ボディに `error.category` フィールドが乗ります。Misskey 等のクライアントが「プレビューできませんでした」を細分化表示する用途。
@@ -726,7 +848,8 @@ Fastify モードで `summaly()` が throw した場合、500 ステータス + 
 | `content_too_large` | ページが大きすぎてプレビュー対象外 | `useRange: true` で先頭領域取得を検討 |
 | `ssrf_blocked` | プライベート IP はプレビュー禁止 | URL を確認 |
 | `network_error` | サーバに到達できません | URL のホスト名を確認 |
-| `connection_dropped` | サーバが応答せず切断されました | WAF 黙殺の典型。`[scraping.fallback]` の対象 |
+| `connection_dropped` | サーバが応答せず切断されました | WAF 黙殺の典型。`[scraping.fallback]` / `curl_cffi` の対象 |
+| `tls_error` | TLS ハンドシェイクまたは証明書検証に失敗しました | 対象サイトの証明書期限切れ / TLS 互換性問題 |
 | `parse_error` | プレビューが取得できませんでした | プラグイン化候補（パース失敗ログで追跡） |
 | `unknown` | 不明なエラー | ログを確認 |
 
@@ -734,7 +857,7 @@ Fastify モードで `summaly()` が throw した場合、500 ステータス + 
 
 **後方互換**: 既存の `error.message` / `error.name` は維持されます。`category` を見ない既存実装は影響を受けません。
 
-エラー観測ログ (phase11.8)
+エラー観測ログ
 ----------------------------------------------------------------
 
 Fastify モードで `summaly()` が throw したとき、`req.log` 経由で **pino ログが 1 行出力**されます。これまではクライアントに 500 を返すだけでサーバ側ログは無音だったため、本番のエラー原因切り分けが不可能でした (例: `https://summaly.riinswork.space/?url=https://amzn.asia/d/...` が 500 になるが原因不明)。
@@ -746,7 +869,7 @@ Fastify モードで `summaly()` が throw したとき、`req.log` 経由で **
 | level | category | 例 |
 |:--|:--|:--|
 | `info` | `not_found` / `bot_blocked` | upstream 404, 403, 429 (普通の bot block) |
-| `warn` | `origin_error` / `timeout` / `unsupported_type` / `content_too_large` / `ssrf_blocked` / `network_error` | upstream 障害・遅延・SSRF ガード発動・型 reject など気にすべき分 |
+| `warn` | `origin_error` / `timeout` / `unsupported_type` / `content_too_large` / `ssrf_blocked` / `network_error` / `connection_dropped` / `tls_error` | upstream 障害・遅延・TLS 切断・SSRF ガード発動・型 reject など外部要因 |
 | `error` | `parse_error` / `unknown` | プラグインのバグ・cheerio 失敗・想定外（必ず確認） |
 
 journalctl で気にすべき分だけ追う例:
@@ -840,7 +963,7 @@ PDF 対応
 
 ### 性的コンテンツを含むサイトのプラグインを除外したい場合
 
-`iwara` / `komiflo` / `nijie` / `dlsite` を除外:
+`dmm` / `iwara` / `komiflo` / `nijie` / `dlsite` を除外:
 
 ```jsonc
 {
@@ -853,13 +976,13 @@ PDF 対応
 
 これらのサイトは `general()` パスで処理されますが、サイト構造によってはタイトル / description が取れない可能性があります。
 
-### YouTube / Spotify の description を取りたい場合
+### YouTube の description を取りたい場合
 
-`youtube` / `spotify` プラグインは oEmbed 直叩きで高速ですが、oEmbed には description フィールドが無いため `description: null` を返します。description（OG meta 由来）を取得したい場合は除外してください:
+`youtube` プラグインは oEmbed 直叩きで高速ですが、oEmbed には description フィールドが無いため `description: null` を返します（`spotify` は track / album でアーティスト名を並行取得して `description` に補完します）。YouTube でも OG meta 由来の description を取得したい場合は `allowedPlugins` から `youtube` を除外してください:
 
 ```jsonc
 {
-  "allowedPlugins": ["amazon", "bluesky", "wikipedia", "branchio-deeplinks"]
+  "allowedPlugins": ["amazon", "bluesky", "wikipedia", "branchio-deeplinks", "spotify"]
 }
 ```
 
@@ -898,6 +1021,8 @@ setAgent({ https: new HttpsProxyAgent('http://proxy:8080') });
 
 - [summaly.nginx.conf.example](deploy-examples/summaly.nginx.conf.example) — nginx reverse proxy 設定
 - [summaly.service.example](deploy-examples/summaly.service.example) — systemd unit（TOML 設定 + `bin/summaly-server.ts`）
+- [summaly-curl-cffi.service.example](deploy-examples/summaly-curl-cffi.service.example) — `curl_cffi` 常駐デーモン（UDS）向け systemd unit
+- [summaly-home-relay.service.example](deploy-examples/summaly-home-relay.service.example) — 自宅マシン側 `fetch-daemon --home-relay` 向け systemd unit
 - [summaly-config.example.toml](deploy-examples/summaly-config.example.toml) — **推奨**: TOML 設定例
 - [summaly-config.example.json](deploy-examples/summaly-config.example.json) — DEPRECATED: 旧 fastify-cli `--options` 用 JSON。リリース 1 サイクル後に削除予定
 

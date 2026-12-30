@@ -7,6 +7,8 @@
 
 - [`summaly.nginx.conf.example`](summaly.nginx.conf.example) — nginx の reverse proxy 設定例
 - [`summaly.service.example`](summaly.service.example) — systemd unit 例（TOML 設定 + `bin/summaly-server.ts`）
+- [`summaly-curl-cffi.service.example`](summaly-curl-cffi.service.example) — `curl_cffi` 常駐デーモン（UDS）向け systemd unit 例
+- [`summaly-home-relay.service.example`](summaly-home-relay.service.example) — 自宅マシン側 `fetch-daemon --home-relay` 向け systemd unit 例
 - [`summaly-config.example.toml`](summaly-config.example.toml) — **推奨**: TOML 設定例
 - [`summaly-config.example.json`](summaly-config.example.json) — DEPRECATED: 旧 fastify-cli `--options` 用 JSON。リリース 1 サイクル後に削除予定
 
@@ -65,8 +67,9 @@ inMemory = true             # Misskey の Got/node-fetch は Cache-Control を�
 inFlightDedup = true        # ストリーミング由来の thundering herd を 1 本化（デフォルト true）
 
 [diagnostics]
-parseFailureLog = true                                   # プラグイン化候補のドメイン発見器
+parseFailureLog = true                                   # プラグイン化候補のドメイン発見器（Path 両方省略で ./data/parse-failures*.jsonl を自動適用）
 parseFailureLogJsonlPath = "/var/log/summaly/parse-failures.jsonl"
+parseFailureLogBlockedJsonlPath = "/var/log/summaly/parse-failures-blocked.jsonl"
 ```
 
 集約データの参照は **JSONL ファイルを `cat | jq` する運用**:

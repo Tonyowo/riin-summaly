@@ -21,13 +21,17 @@ import type { DomainStrategy } from '@/utils/domain-strategy-cache.js';
 /**
  * 全 strategy 一覧。`challengers` は通常 `ALL_STRATEGIES - champion` で導出する。
  */
-export const ALL_STRATEGIES: readonly DomainStrategy[] = ['default', 'fallback_ua', 'proxy', 'curl_cffi'];
+export const ALL_STRATEGIES: readonly DomainStrategy[] = ['default', 'fallback_ua', 'proxy', 'curl_cffi', 'home_relay'];
 
 export interface HedgedRaceConfig {
 	/** 第一候補。即起動 */
 	champion: DomainStrategy;
 	/** 並列発火対象 (= ALL_STRATEGIES - champion - 起動不可な経路) */
 	challengers: readonly DomainStrategy[];
+	/** Stage 1 (champion + challengers) がすべて失敗・invalid だったときだけ起動する 2 段目候補 */
+	fallbackChallengers?: readonly DomainStrategy[];
+	/** 操作全体の締切時刻 (unix ms)。超過時は Stage 2 を起動せず、実行中の Stage 2 を中断する */
+	deadlineMs?: number;
 	/**
 	 * champion 起動から N ms 経過したら challengers を並列起動 (default 5000)。
 	 * 0 にすると champion と challengers が同時起動 (= 完全並列。debug / explore 用途)。
@@ -58,7 +62,7 @@ export interface HedgedRaceResult<T> {
 	outcomes: Partial<Record<DomainStrategy, HedgedOutcome>>;
 }
 
-export type HedgedOutcome = 'valid' | 'invalid' | 'error' | 'gate_failed';
+export type HedgedOutcome = 'valid' | 'invalid' | 'error' | 'gate_failed' | 'aborted';
 
 /**
  * `fetchByStrategy` の関数シグネチャ。
@@ -145,10 +149,10 @@ export async function hedgedRace<T>(
 	// (勝者は既に resolve 済みだが、signal の abort listener が後追いで発火して
 	// 副作用を起こすケースを防ぐ)
 	let winnerStrategy: DomainStrategy | undefined;
-	// champion が threshold 前に失敗したときの error を outer scope に保持。
-	// inFlight には challengers のみが入るため、全 reject 時の cause 集計で
-	// champion error が漏れないように後で補填する。
+	// champion が threshold 前に失敗・invalid で決着したときの情報を outer scope に保持。
+	// inFlight には challengers のみが入るため、全滅時に cause や thin response が漏れないように補填する。
 	let championError: unknown;
+	let championInvalidResult: T | undefined;
 
 	const launchStrategy = (strategy: DomainStrategy): Promise<Settled<T>> => {
 		const ac = new AbortController();
@@ -156,26 +160,37 @@ export async function hedgedRace<T>(
 		return fetchByStrategy(strategy, ac.signal)
 			.then((result) => {
 				latencyMs[strategy] = Date.now() - startTime;
+				if (result == null && outcomes[strategy] == null) {
+					outcomes[strategy] = 'gate_failed';
+				}
 				return { strategy, result, error: undefined };
 			})
 			.catch((error) => {
 				latencyMs[strategy] = Date.now() - startTime;
+				if (outcomes[strategy] == null) {
+					outcomes[strategy] = ac.signal.aborted ? 'aborted' : 'error';
+				}
 				return { strategy, result: null, error };
 			});
 	};
 
 	let thresholdHandle: ReturnType<typeof setTimeout> | undefined;
+	let stage2DeadlineHandle: ReturnType<typeof setTimeout> | undefined;
 
 	try {
 		const championPromise = launchStrategy(config.champion);
 
-		// threshold タイマ — champion 単独勝負のための時間窓
-		const thresholdPromise = new Promise<'__threshold__'>((resolve) => {
-			thresholdHandle = setTimeout(() => resolve('__threshold__'), Math.max(0, config.thresholdMs));
-		});
-
-		// race champion vs threshold
-		const first = await Promise.race([championPromise, thresholdPromise]);
+		let first: Settled<T> | '__threshold__';
+		if (config.thresholdMs <= 0 && config.challengers.length > 0) {
+			// thresholdMs <= 0 のときはタイマを張らず即座に champion + challengers を同時起動
+			first = '__threshold__';
+		} else {
+			// threshold タイマ — champion 単独勝負のための時間窓
+			const thresholdPromise = new Promise<'__threshold__'>((resolve) => {
+				thresholdHandle = setTimeout(() => resolve('__threshold__'), Math.max(0, config.thresholdMs));
+			});
+			first = await Promise.race([championPromise, thresholdPromise]);
+		}
 
 		if (first !== '__threshold__') {
 			// champion が threshold 前に決着 (成功 or 失敗)
@@ -193,6 +208,7 @@ export async function hedgedRace<T>(
 					};
 				}
 				outcomes[config.champion] = 'invalid';
+				championInvalidResult = first.result;
 			} else {
 				outcomes[config.champion] = first.error != null ? 'error' : 'gate_failed';
 				if (first.error != null) {
@@ -227,7 +243,12 @@ export async function hedgedRace<T>(
 				if (settled.error != null) throw settled.error;
 				if (settled.result == null) throw new Error('gate_failed');
 				const valid = await classifyValidity(settled.result, isValidResponse);
-				if (!valid) throw new Error('invalid');
+				if (!valid) {
+					if (outcomes[settled.strategy] == null) {
+						outcomes[settled.strategy] = 'invalid';
+					}
+					throw new Error('invalid');
+				}
 				return settled;
 			}),
 		);
@@ -238,31 +259,26 @@ export async function hedgedRace<T>(
 			const validResult = await Promise.any(wrappers);
 			outcomes[validResult.strategy] = 'valid';
 			winnerStrategy = validResult.strategy;
-			// 残り inflight を abort
+			// 残り inflight を abort し、未決着だった経路を aborted として記録
 			for (const [s, ac] of aborters) {
-				if (s !== validResult.strategy) ac.abort();
-			}
-			// 他経路の outcome を非同期に拾って outcomes に反映 (caller の log 用、await はしない)
-			void Promise.allSettled(inFlight).then((settledList) => {
-				for (const r of settledList) {
-					if (r.status !== 'fulfilled') continue;
-					const s = r.value.strategy;
-					if (outcomes[s] != null) continue;
-					outcomes[s] = r.value.error != null
-						? 'error'
-						: (r.value.result == null ? 'gate_failed' : 'invalid');
+				if (s !== validResult.strategy) {
+					if (outcomes[s] == null) {
+						outcomes[s] = 'aborted';
+					}
+					ac.abort();
 				}
-			});
+			}
+			// 返却時点の確定済み outcomes / latencyMs をスナップショットで返す（返却後の非同期 mutate によるログ競合を防ぐ）
 			return {
 				response: validResult.result as T,
 				winnerStrategy: validResult.strategy,
 				hedgeFired: fired,
-				latencyMs,
-				outcomes,
+				latencyMs: { ...latencyMs },
+				outcomes: { ...outcomes },
 			};
 		} catch {
-			// Promise.any が AggregateError で reject = 全経路が error / gate_failed / invalid
-			// 全 settled を集めて、最速の thin (= invalid だが result あり) を返す
+			// Promise.any が AggregateError で reject = Stage 1 全経路が error / gate_failed / invalid
+			// 全 settled を集めて outcomes を確定させる
 			const settledList = await Promise.all(inFlight);
 
 			// outcomes に反映
@@ -272,6 +288,80 @@ export async function hedgedRace<T>(
 					? 'error'
 					: (s.result == null ? 'gate_failed' : 'invalid');
 			}
+
+			// Stage 2: 確定エラーや締切超過がなく Stage 1 が全滅した場合のみ発火する
+			const fallbackStrategies = config.fallbackChallengers ?? [];
+			const stage1Errors: unknown[] = [];
+			if (championError != null) stage1Errors.push(championError);
+			for (const s of settledList) {
+				if (s.error != null) stage1Errors.push(s.error);
+			}
+			const hasFinalStage1Error = stage1Errors.some((e) => config.isFinalError?.(e) === true);
+			const deadlineExceeded = config.deadlineMs != null && Date.now() >= config.deadlineMs;
+			let stage2Fired = false;
+			if (fallbackStrategies.length > 0 && !hasFinalStage1Error && !deadlineExceeded) {
+				stage2Fired = true;
+				const stage2Promises = fallbackStrategies.map(launchStrategy);
+				if (config.deadlineMs != null) {
+					const remainingMs = Math.max(1, config.deadlineMs - Date.now());
+					stage2DeadlineHandle = setTimeout(() => {
+						for (const s of fallbackStrategies) {
+							if (outcomes[s] == null) {
+								outcomes[s] = 'aborted';
+							}
+							aborters.get(s)?.abort();
+						}
+					}, remainingMs);
+				}
+				const stage2Wrappers = stage2Promises.map((p) =>
+					p.then(async (settled) => {
+						if (settled.error != null) throw settled.error;
+						if (settled.result == null) throw new Error('gate_failed');
+						const valid = await classifyValidity(settled.result, isValidResponse);
+						if (!valid) {
+							if (outcomes[settled.strategy] == null) {
+								outcomes[settled.strategy] = 'invalid';
+							}
+							throw new Error('invalid');
+						}
+						return settled;
+					}),
+				);
+				stage2Wrappers.forEach((w) => { w.catch(() => { /* noop */ }); });
+
+				try {
+					const stage2Winner = await Promise.any(stage2Wrappers);
+					outcomes[stage2Winner.strategy] = 'valid';
+					winnerStrategy = stage2Winner.strategy;
+					for (const [s, ac] of aborters) {
+						if (s !== stage2Winner.strategy) {
+							if (outcomes[s] == null) {
+								outcomes[s] = 'aborted';
+							}
+							ac.abort();
+						}
+					}
+					return {
+						response: stage2Winner.result as T,
+						winnerStrategy: stage2Winner.strategy,
+						hedgeFired: true,
+						latencyMs: { ...latencyMs },
+						outcomes: { ...outcomes },
+					};
+				} catch {
+					const stage2Settled = await Promise.all(stage2Promises);
+					for (const s of stage2Settled) {
+						if (outcomes[s.strategy] == null) {
+							outcomes[s.strategy] = s.error != null
+								? 'error'
+								: (s.result == null ? 'gate_failed' : 'invalid');
+						}
+						settledList.push(s);
+					}
+				}
+			}
+
+			const anyHedgeFired = fired || stage2Fired;
 
 			// 最速の invalid (= thin だが result あり) を選ぶ
 			const invalidsWithResult = settledList
@@ -283,7 +373,19 @@ export async function hedgedRace<T>(
 				return {
 					response: winner.result as T,
 					winnerStrategy: winner.strategy,
-					hedgeFired: fired,
+					hedgeFired: anyHedgeFired,
+					latencyMs,
+					outcomes,
+				};
+			}
+
+			// challengers がすべて error / gate_failed でも champion が thin response を返していればそれを採用
+			if (championInvalidResult !== undefined) {
+				winnerStrategy = config.champion;
+				return {
+					response: championInvalidResult,
+					winnerStrategy: config.champion,
+					hedgeFired: anyHedgeFired,
 					latencyMs,
 					outcomes,
 				};
@@ -299,7 +401,7 @@ export async function hedgedRace<T>(
 			}
 			// hedge 情報 (hedgeFired / outcomes / latencyMs) を error に載せて catch 側に伝える。
 			// hedge fire しているケース (= 全 challenger fail で error 集約) でも本番診断が可能。
-			const hedgeInfo = { hedgeFired: fired, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
+			const hedgeInfo = { hedgeFired: anyHedgeFired, outcomes: { ...outcomes }, latencyMs: { ...latencyMs } };
 			if (causes.length === 0) {
 				// 全 gate_failed (= config 上使える経路がなかった、champion も即時 gate_failed だった)
 				throw new HedgedRaceAllFailedError(
@@ -311,6 +413,7 @@ export async function hedgedRace<T>(
 		}
 	} finally {
 		if (thresholdHandle != null) clearTimeout(thresholdHandle);
+		if (stage2DeadlineHandle != null) clearTimeout(stage2DeadlineHandle);
 		// 二重防御: 残っている inflight を全 abort (勝者は除外。signal の abort listener が
 		// 後追いで発火して副作用を起こすのを避ける)
 		for (const [s, ac] of aborters) {

@@ -14,11 +14,12 @@ import { Readable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { Agent as httpAgent } from 'node:http';
 import { Agent as httpsAgent } from 'node:https';
-import { expect, test, describe, beforeEach, afterEach, afterAll } from 'vitest';
-import fastify, { type FastifyInstance } from 'fastify';
+import { expect, test, describe, beforeEach, afterEach, afterAll, vi } from 'vitest';
+import fastify, { type FastifyBaseLogger, type FastifyInstance } from 'fastify';
 import summalyPlugin, { summaly, summalyDefaultOptions, type SummalyOptions } from '@/index.js';
+import type Summary from '@/summary.js';
 import { StatusError } from '@/utils/status-error.js';
-import { getJson } from '@/utils/got.js';
+import { getJson, setAgent } from '@/utils/got.js';
 import { KNOWN_SHORT_HOSTS } from '@/utils/short-urls.js';
 import { BROWSER_UA } from '@/utils/user-agents.js';
 import { plugins as builtinPlugins } from '@/plugins/index.js';
@@ -27,8 +28,8 @@ import { sanitizeUrl } from '@/utils/sanitize-url.js';
 import { detectEncoding, toUtf8 } from '@/utils/encoding.js';
 import { destroyDefaultAgents } from '@/utils/agent.js';
 import { resetHedgeSuppressCache } from '@/utils/hedge-suppress.js';
+import { resetIconCache } from '@/utils/icon-cache.js';
 import * as iconv from 'iconv-lite';
-import Encoding from 'encoding-japanese';
 
 const _filename = fileURLToPath(import.meta.url);
 const _dirname = dirname(_filename);
@@ -63,6 +64,8 @@ afterEach(async () => {
 	// hedge 抑制キャッシュ (phase20.3) はモジュールシングルトンのため、全経路失敗するテストが
 	// 'localhost' を抑制登録すると後続テストの challenger fan-out 期待が崩れる。毎テスト後にリセット
 	resetHedgeSuppressCache();
+	// favicon 検証キャッシュ (phase21.3) は同一 localhost URL を使う連続テスト間で汚染しうるため毎テスト後にリセット
+	resetIconCache();
 	if (app != null) {
 		await app.close();
 		app = null;
@@ -335,6 +338,228 @@ describe('local tests', () => {
 			expect(summary.title).toBe('Broken Favicon');
 			expect(summary.icon).toBeNull();
 			expect(summary.thumbnail).toBeNull();
+		});
+	});
+
+	describe('favicon HEAD キャッシュ (phase21.3)', () => {
+		test('同一ホストの 2 記事目で HTML は 2 回取得し、/favicon.ico への HEAD は 1 回のみで完了する', async () => {
+			let htmlHits = 0;
+			let faviconHeadHits = 0;
+			app = fastify();
+			for (const path of ['/page1', '/page2']) {
+				app.get(path, (req, reply) => {
+					if (req.method === 'GET') htmlHits++;
+					const html = `<html><head><title>${path}</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>`;
+					reply.header('content-type', 'text/html');
+					reply.header('content-length', html.length);
+					return reply.send(html);
+				});
+			}
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(200).header('content-type', 'image/x-icon').send();
+			});
+			await app.listen({ port });
+
+			const s1 = await summaly(`${host}/page1`);
+			const s2 = await summaly(`${host}/page2`);
+			expect(s1.icon).toBe(`${host}/favicon.ico`);
+			expect(s2.icon).toBe(`${host}/favicon.ico`);
+			expect(htmlHits).toBe(2);
+			expect(faviconHeadHits).toBe(1);
+		});
+
+		test('/favicon.ico が 404 のとき 2 ページ目以降 HEAD が飛ばない（ネガティブキャッシュ）', async () => {
+			let faviconHeadHits = 0;
+			app = fastify();
+			for (const path of ['/p1', '/p2']) {
+				app.get(path, (_req, reply) => {
+					const html = `<html><head><title>${path}</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>`;
+					reply.header('content-type', 'text/html');
+					reply.header('content-length', html.length);
+					return reply.send(html);
+				});
+			}
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(404).send();
+			});
+			await app.listen({ port });
+
+			const s1 = await summaly(`${host}/p1`);
+			const s2 = await summaly(`${host}/p2`);
+			expect(s1.icon).toBeNull();
+			expect(s2.icon).toBeNull();
+			expect(faviconHeadHits).toBe(1);
+		});
+
+		test('setAgent() 設定中はキャッシュをバイパスし、切替時にリセットされる', async () => {
+			let faviconHeadHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const html = '<html><head><title>Agent</title><link rel="icon" href="/favicon.ico"></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', html.length);
+				return reply.send(html);
+			});
+			app.head('/favicon.ico', (_req, reply) => {
+				faviconHeadHits++;
+				return reply.status(200).header('content-type', 'image/x-icon').send();
+			});
+			await app.listen({ port });
+
+			const customAgent = new httpAgent();
+			try {
+				// 通常経路でキャッシュを温める（HEAD: 1）
+				await summaly(host);
+				expect(faviconHeadHits).toBe(1);
+
+				// 外部 agent 設定でキャッシュがリセットされ、設定中は毎回 HEAD が飛ぶ（HEAD: 2, 3）
+				setAgent({ http: customAgent });
+				await summaly(host);
+				await summaly(host);
+				expect(faviconHeadHits).toBe(3);
+
+				// 外部 agent 解除でもリセットされ、次の通常リクエストが再検証する（HEAD: 4）、その次は HIT（HEAD: 4）
+				setAgent({});
+				await summaly(host);
+				await summaly(host);
+				expect(faviconHeadHits).toBe(4);
+			} finally {
+				setAgent({});
+				customAgent.destroy();
+			}
+		});
+	});
+
+	describe('JSON-LD フォールバック抽出 (phase21.1)', () => {
+		test('OGP 無し・<body> 末尾 JSON-LD から title / description / thumbnail / sitename を補完する', async () => {
+			app = fastify();
+			app.get('/product', (_req, reply) => {
+				const html = '<html><head><title></title>'
+					+ '<link rel="apple-touch-icon" href="/touch.png">'
+					+ '<link rel="icon" href="/favicon.png">'
+					+ '</head><body><main>x</main>'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({
+						'@context': 'https://schema.org',
+						'@type': 'Product',
+						name: 'Sample Gadget',
+						description: 'Gadget description from JSON-LD',
+						image: '/images/gadget.jpg',
+						publisher: { name: 'Gadget Shop' },
+					})
+					+ '</script></body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			app.head('/favicon.png', (_req, reply) => reply.status(200).header('content-type', 'image/png').send());
+			await app.listen({ port });
+
+			const summary = await summaly(`${host}/product`);
+			expect(summary.title).toBe('Sample Gadget');
+			expect(summary.description).toBe('Gadget description from JSON-LD');
+			// JSON-LD image は apple-touch-icon / favicon より優先され、相対パスが解決される
+			expect(summary.thumbnail).toBe(`${host}/images/gadget.jpg`);
+			expect(summary.sitename).toBe('Gadget Shop');
+			expect(summary.icon).toBe(`${host}/favicon.png`);
+		});
+
+		test('og:image がある場合は JSON-LD 画像より og:image が優先される', async () => {
+			app = fastify();
+			app.get('/og-priority', (_req, reply) => {
+				const html = '<html><head>'
+					+ '<meta property="og:title" content="OG">'
+					+ '<meta property="og:image" content="https://cdn.example/og.jpg">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', headline: 'LD', image: 'https://cdn.example/ld.jpg' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			const summary = await summaly(`${host}/og-priority`);
+			expect(summary.title).toBe('OG');
+			expect(summary.thumbnail).toBe('https://cdn.example/og.jpg');
+		});
+
+		test('og:title 無しで <title> がサイト名のみ・ホスト名のみのとき JSON-LD headline で救済する', async () => {
+			app = fastify();
+			app.get('/site-only', (_req, reply) => {
+				const html = '<html><head>'
+					+ '<title>Example Store</title>'
+					+ '<meta property="og:site_name" content="Example Store">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({
+						'@type': 'Article',
+						headline: 'Rescued &amp; Cleaned Headline - Example Store',
+					})
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			app.get('/host-only', (_req, reply) => {
+				const html = `<html><head><title>localhost:${port}</title>`
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'NewsArticle', headline: 'Host Rescued' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/site-only`)).title).toBe('Rescued & Cleaned Headline');
+			expect((await summaly(`${host}/host-only`)).title).toBe('Host Rescued');
+		});
+
+		test('通常の固有 <title> と og:title は JSON-LD headline で上書きされない', async () => {
+			app = fastify();
+			app.get('/normal-title', (_req, reply) => {
+				const html = '<html><head><title>Original Page Title</title>'
+					+ '<meta property="og:site_name" content="My Site">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', headline: 'Should Not Override' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/normal-title`)).title).toBe('Original Page Title');
+		});
+
+		test('敵対的 JSON-LD の javascript: / data: 画像 URL は拒否され apple-touch-icon へフォールバックする', async () => {
+			app = fastify();
+			app.get('/evil-js', (_req, reply) => {
+				const html = '<html><head><title>Safe Page</title>'
+					+ '<link rel="apple-touch-icon" href="/safe-touch.png">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', image: 'javascript:alert(1)' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			app.get('/evil-data', (_req, reply) => {
+				const html = '<html><head><title>Safe Page</title>'
+					+ '<link rel="apple-touch-icon" href="/safe-touch.png">'
+					+ '<script type="application/ld+json">'
+					+ JSON.stringify({ '@type': 'Article', image: 'data:image/png;base64,AAA' })
+					+ '</script></head><body>x</body></html>';
+				reply.header('content-type', 'text/html');
+				reply.header('content-length', Buffer.byteLength(html));
+				return reply.send(html);
+			});
+			await app.listen({ port });
+
+			expect((await summaly(`${host}/evil-js`)).thumbnail).toBe(`${host}/safe-touch.png`);
+			expect((await summaly(`${host}/evil-data`)).thumbnail).toBe(`${host}/safe-touch.png`);
 		});
 	});
 
@@ -2072,125 +2297,12 @@ describe('local tests', () => {
 					expect(buildSummaryFromRegistry(42)).toBeNull();
 				});
 			});
-
-			describe('twitter (X) プラグイン (phase6.1)', () => {
-				test('test() は (twitter|x).com/<user>/status/<id> にマッチする', async () => {
-					const { test: matchTest } = await import('@/plugins/twitter.js');
-					expect(matchTest(new URL('https://twitter.com/jack/status/20'))).toBe(true);
-					expect(matchTest(new URL('https://x.com/jack/status/20'))).toBe(true);
-					expect(matchTest(new URL('https://x.com/jack/status/1234567890123456789'))).toBe(true);
-
-					expect(matchTest(new URL('https://x.com/jack'))).toBe(false);
-					expect(matchTest(new URL('https://mobile.twitter.com/jack/status/20'))).toBe(false);
-					expect(matchTest(new URL('https://x.com/i/lists/123'))).toBe(false);
-					expect(matchTest(new URL('https://example.com/x.com/jack/status/20'))).toBe(false);
-				});
-
-				test('calcToken は決定的で 0 と . を含まない', async () => {
-					const { calcToken } = await import('@/plugins/twitter.js');
-					const t1 = calcToken('1234567890123456789');
-					const t2 = calcToken('1234567890123456789');
-					expect(t1).toBe(t2);
-					expect(t1).not.toMatch(/[0.]/);
-					expect(t1.length).toBeGreaterThan(0);
-				});
-
-				test('buildSummary はテキストツイートから description を組み立てる（player は null = Misskey 側展開導線に委ねる）', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					const fixture = {
-						text: 'just setting up my twttr',
-						user: { name: 'jack', profile_image_url_https: 'https://pbs.twimg.com/profile_images/123/abc_normal.jpg' },
-					};
-					const summary = buildSummary('20', fixture);
-					expect(summary).not.toBeNull();
-					expect(summary!.title).toBe('jack on X');
-					expect(summary!.icon).toBe('https://abs.twimg.com/favicons/twitter.3.ico');
-					expect(summary!.description).toBe('just setting up my twttr');
-					expect(summary!.sitename).toBe('X');
-					// `_normal.` を除いたオリジナル profile 画像が thumbnail に
-					expect(summary!.thumbnail).toBe('https://pbs.twimg.com/profile_images/123/abc.jpg');
-					// player は null（Misskey の「ポストを展開する」機能と重複しないように）
-					expect(summary!.player.url).toBeNull();
-					expect(summary!.player.width).toBeNull();
-					expect(summary!.player.height).toBeNull();
-					expect(summary!.player.allow).toEqual([]);
-				});
-
-				test('複数画像ツイートは medias[] に全画像 + thumbnail に先頭', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					const fixture = {
-						text: 'photo dump https://t.co/abc',
-						user: { name: 'photog' },
-						photos: [
-							{ url: 'https://pbs.twimg.com/media/img1.jpg' },
-							{ url: 'https://pbs.twimg.com/media/img2.jpg' },
-							{ url: 'https://pbs.twimg.com/media/img3.jpg' },
-						],
-						entities: { media: [{ indices: [11, 34] }] },
-					};
-					const summary = buildSummary('100', fixture);
-					expect(summary!.medias).toEqual([
-						'https://pbs.twimg.com/media/img1.jpg',
-						'https://pbs.twimg.com/media/img2.jpg',
-						'https://pbs.twimg.com/media/img3.jpg',
-					]);
-					expect(summary!.thumbnail).toBe('https://pbs.twimg.com/media/img1.jpg');
-					// entities.media[0].indices[0] = 11 で本文末尾の `https://t.co/abc` が切り落とされる
-					expect(summary!.description).toBe('photo dump');
-				});
-
-				test('動画ツイートは video.poster を thumbnail に優先', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					const fixture = {
-						text: 'video',
-						user: { name: 'videog', profile_image_url_https: 'https://pbs.twimg.com/profile_images/x/y_normal.jpg' },
-						video: { poster: 'https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/abc.jpg' },
-						photos: [{ url: 'https://should.not.use/img.jpg' }],
-					};
-					const summary = buildSummary('200', fixture);
-					expect(summary!.thumbnail).toBe('https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/abc.jpg');
-				});
-
-				test('possibly_sensitive を sensitive にマップ', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					expect(buildSummary('1', { text: 'a', user: { name: 'u' }, possibly_sensitive: true })!.sensitive).toBe(true);
-					expect(buildSummary('1', { text: 'a', user: { name: 'u' }, possibly_sensitive: false })!.sensitive).toBe(false);
-					expect(buildSummary('1', { text: 'a', user: { name: 'u' } })!.sensitive).toBe(false);
-				});
-
-				test('json が null / object でない場合は null を返す（壊れた CDN レスポンス）', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					expect(buildSummary('1', null)).toBeNull();
-					expect(buildSummary('1', 'not-an-object')).toBeNull();
-					expect(buildSummary('1', 42)).toBeNull();
-				});
-
-				test('user.name が無いと title は "X" にフォールバック', async () => {
-					const { buildSummary } = await import('@/plugins/twitter.js');
-					const summary = buildSummary('1', { text: 'orphan tweet' });
-					expect(summary!.title).toBe('X');
-				});
-			});
 		});
 	});
 
 	describe('phase2.2 mei23 取り込み', () => {
 		describe('allowedPlugins', () => {
-			function setupWikipediaMockApp() {
-				app = fastify();
-				app.get('/api', (_req, reply) => {
-					return reply.send({
-						query: {
-							pages: {
-								'1': { title: 'KISS', extract: 'A KISS test page.' },
-							},
-						},
-					});
-				});
-				return app.listen({ port });
-			}
-
-			test('未指定のとき wikipedia URL に wikipedia プラグインが当たる', async () => {
+			test('allowedPlugins 未指定時は全組み込みプラグインが有効で、カスタムプラグインも動作する', async () => {
 				app = fastify();
 				app.get('/', (_req, reply) => {
 					const content = fs.readFileSync(_dirname + '/htmls/basic.html');
@@ -2200,28 +2312,41 @@ describe('local tests', () => {
 				});
 				await app.listen({ port });
 
-				// 確認: wikipedia プラグインの test() が当たるホストを使うが、
-				// fixture で general パスでも summary が取れるサイトを mock する
-				// → ここは allowedPlugins=undefined で general or builtin が透過することを確認
 				const summary = await summaly(host);
-				expect(summary).toBeDefined();
+				expect(summary.title).toBe('KISS principle');
 			});
 
-			test('allowedPlugins: ["amazon"] のとき wikipedia URL は general パスへフォールバック', async () => {
-				app = fastify();
-				app.get('/', (_req, reply) => {
-					const content = fs.readFileSync(_dirname + '/htmls/basic.html');
-					reply.header('content-length', content.length);
-					reply.header('content-type', 'text/html');
-					return reply.send(content);
-				});
-				await app.listen({ port });
-
-				// localhost なので wikipedia プラグインの test() に当たらないが、
-				// allowedPlugins フィルタが組み込みプラグインを正しく絞り込むことを確認するために
-				// builtinPlugins 配列が指定 name でフィルタされていることをユニットテスト的に検証
-				const summary = await summaly(host, { allowedPlugins: ['amazon'] });
-				expect(summary).toBeDefined();
+			test('allowedPlugins で組み込みプラグインを絞り込んだとき、除外されたプラグインは発火しない', async () => {
+				const wikiPlugin = builtinPlugins.find(p => p.name === 'wikipedia')!;
+				const wikiSpy = vi.spyOn(wikiPlugin, 'summarize');
+				try {
+					// allowedPlugins に wikipedia を含めない状態で wikipedia URL 向けのフィルタを検証:
+					// カスタムプラグインを後ろに置いたとき、allowedPlugins=['amazon'] なら wikipedia がスキップされて
+					// カスタムプラグインに到達する
+					const customSummary: Summary = {
+						title: 'Custom Fallback',
+						icon: null,
+						description: null,
+						thumbnail: null,
+						player: { url: null, width: null, height: null, allow: [] },
+						sitename: 'Custom',
+						activityPub: null,
+						fediverseCreator: null,
+					};
+					const res = await summaly('https://ja.wikipedia.org/wiki/Misskey', {
+						followRedirects: false,
+						allowedPlugins: ['amazon'],
+						plugins: [{
+							name: 'custom-wiki-catcher',
+							test: (u) => u.hostname === 'ja.wikipedia.org',
+							summarize: async () => customSummary,
+						}],
+					});
+					expect(wikiSpy).not.toHaveBeenCalled();
+					expect(res.title).toBe('Custom Fallback');
+				} finally {
+					wikiSpy.mockRestore();
+				}
 			});
 
 			test('allowedPlugins: [] のとき組み込み全 disable でも general で動く', async () => {
@@ -2235,12 +2360,9 @@ describe('local tests', () => {
 				await app.listen({ port });
 
 				const summary = await summaly(host, { allowedPlugins: [] });
-				expect(summary).toBeDefined();
-				expect(summary.title).toBeDefined();
+				expect(summary.title).toBe('KISS principle');
 			});
 
-			// 上記 3 テストは「summaly が壊れない」ことを保証するスモークテスト。
-			// ここではフィルタロジック自体を builtinPlugins に対して直接検証する
 			test('allowedPlugins フィルタのユニット動作: name でマッチするプラグインだけが残る', () => {
 				const allowed = ['amazon', 'wikipedia'];
 				const filtered = builtinPlugins.filter(p => p.name != null && allowed.includes(p.name));
@@ -2346,7 +2468,7 @@ describe('local tests', () => {
 			});
 		});
 
-		describe('encoding 強化（jschardet + encoding-japanese）', () => {
+		describe('encoding 強化（Content-Type / <meta> / jschardet + TextDecoder）', () => {
 			test('UTF-8 を正しく検出して decode する', () => {
 				const buf = Buffer.from('<html><head><title>こんにちは</title></head></html>', 'utf-8');
 				const enc = detectEncoding(buf);
@@ -2363,25 +2485,99 @@ describe('local tests', () => {
 				expect(decoded).toContain('テスト');
 			});
 
-			test('ISO-2022-JP は encoding-japanese 経由で decode できる', () => {
-				const text = '<html><head><meta charset="ISO-2022-JP"><title>テスト</title></head></html>';
-				const arr = Encoding.convert(Encoding.stringToCode(text), { from: 'UNICODE', to: 'JIS', type: 'array' });
-				const buf = Buffer.from(arr);
-				// detectEncoding は <meta charset> から ISO-2022-JP を引けば良い
+			test('<meta> より前にあるほかのタグの charset 属性 (<script charset="UTF-8">) を拾わない', () => {
+				const html = '<html><head><script src="a.js" charset="UTF-8"></script>'
+					+ '<meta http-equiv="Content-Type" content="text/html; charset=Shift_JIS"><title>アサヒ</title></head></html>';
+				const buf: Buffer = iconv.encode(html, 'cp932');
+				const decoded = toUtf8(buf, detectEncoding(buf, 'text/html'));
+				expect(decoded).toContain('アサヒ');
+				expect(decoded).not.toContain('\uFFFD');
+			});
+
+			test('ISO-2022-JP は標準 TextDecoder 経由で decode できる', () => {
+				// JIS X 0208 で "テスト": ESC $ B 0x25 0x46 0x25 0x39 0x25 0x48 ESC ( B
+				const buf = Buffer.concat([
+					Buffer.from('<html><head><meta charset="ISO-2022-JP"><title>', 'ascii'),
+					Buffer.from([0x1b, 0x24, 0x42, 0x25, 0x46, 0x25, 0x39, 0x25, 0x48, 0x1b, 0x28, 0x42]),
+					Buffer.from('</title></head></html>', 'ascii'),
+				]);
 				const enc = detectEncoding(buf);
 				expect(enc.toLowerCase()).toBe('iso-2022-jp');
 				const decoded = toUtf8(buf, enc);
 				expect(decoded).toContain('テスト');
 			});
+
+			test('Content-Type ヘッダの charset を <meta> や jschardet より優先する', () => {
+				const sjisBuf = iconv.encode('<html><head><title>短い</title></head></html>', 'shift_jis');
+				expect(detectEncoding(sjisBuf, 'text/html; charset=Shift_JIS').toLowerCase()).toBe('cp932');
+				expect(toUtf8(sjisBuf, 'cp932')).toContain('短い');
+			});
+
+			test('先頭 4 KiB を超える位置にある <meta charset> も 64 KiB 拡張走査で検出できる', () => {
+				const filler = '/* ' + 'a'.repeat(5000) + ' */';
+				const html = `<html><head><style>${filler}</style><meta charset="Shift_JIS"><title>短い</title></head></html>`;
+				const buf = iconv.encode(html, 'shift_jis');
+				expect(detectEncoding(buf).toLowerCase()).toBe('cp932');
+				expect(toUtf8(buf, 'cp932')).toContain('短い');
+			});
+
+			test('UTF-8 BOM は Content-Type より優先され、toUtf8 が先頭 BOM を取り除く', () => {
+				const utf8WithBom = Buffer.concat([
+					Buffer.from([0xef, 0xbb, 0xbf]),
+					Buffer.from('<html><head><title>BOM付き</title></head></html>', 'utf-8'),
+				]);
+				expect(detectEncoding(utf8WithBom, 'text/html; charset=Shift_JIS')).toBe('utf-8');
+				const decoded = toUtf8(utf8WithBom, 'utf-8');
+				expect(decoded.startsWith('<html>')).toBe(true);
+				expect(decoded).toContain('BOM付き');
+			});
+		});
+
+		describe('general: link の rel / type 大小文字非区別一致', () => {
+			test('rel="Shortcut Icon" / rel="Alternate" / type="application/json+oEmbed" を取りこぼさない', async () => {
+				app = fastify();
+				app.get('/', (_req, reply) => {
+					reply.header('content-type', 'text/html; charset=utf-8');
+					return reply.send(`<html><head>
+						<title>Case Test</title>
+						<link rel="Shortcut Icon" href="/custom.ico">
+						<link rel="Alternate" type="application/activity+JSON" href="https://example.com/ap/note">
+					</head><body></body></html>`);
+				});
+				app.head('/custom.ico', (_req, reply) => {
+					reply.header('content-type', 'image/x-icon');
+					return reply.send();
+				});
+				await app.listen({ port });
+
+				const summary = await summaly(host);
+				expect(summary.icon).toBe(`${host}/custom.ico`);
+				expect(summary.activityPub).toBe('https://example.com/ap/note');
+			});
 		});
 
 		describe('medias', () => {
-			test('Summary 型に medias?: string[] が optional で存在する', () => {
-				// 型レベルの確認 — 実装では未設定（undefined）が既定
-				const sample: { medias?: string[] } = {};
-				expect(sample.medias).toBeUndefined();
-				sample.medias = ['https://example.com/a.jpg', 'https://example.com/b.jpg'];
-				expect(sample.medias).toHaveLength(2);
+			test('Summary 型に medias?: string[] が optional で存在し、summaly() が unsafe URL をサニタイズする', async () => {
+				const sample: Summary = {
+					title: 'Gallery',
+					icon: null,
+					description: null,
+					thumbnail: null,
+					player: { url: null, width: null, height: null, allow: [] },
+					sitename: null,
+					activityPub: null,
+					fediverseCreator: null,
+					medias: ['https://example.com/a.jpg', 'javascript:alert(1)', 'https://example.com/b.jpg'],
+				};
+				const res = await summaly('https://medias-test.example/post', {
+					followRedirects: false,
+					plugins: [{
+						name: 'medias-test',
+						test: (u) => u.hostname === 'medias-test.example',
+						summarize: async () => sample,
+					}],
+				});
+				expect(res.medias).toEqual(['https://example.com/a.jpg', 'https://example.com/b.jpg']);
 			});
 		});
 	});
@@ -2507,6 +2703,304 @@ describe('local tests', () => {
 			const r2 = await proxyApp!.inject({ method: 'GET', url: '/', query: { url: `${host}/#section2` } });
 			expect(r2.headers['x-cache']).toBe('HIT');
 			expect(getOriginHits()).toBe(hitsAfter1);
+		});
+
+		test('トラッキングクエリ違いは同一キャッシュを共有し、origin へ元 URL を送りつつ返却 summary.url から除去する', async () => {
+			const receivedUrls: string[] = [];
+			app = fastify();
+			app.get('/', (req, reply) => {
+				receivedUrls.push(req.url);
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=42&utm_source=a&fbclid=secretA` },
+			});
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			expect(receivedUrls).toEqual(['/?id=42&utm_source=a&fbclid=secretA']);
+			expect(JSON.parse(r1.body).url).toBe(`${host}/?id=42`);
+
+			const r2 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?utm_source=b&id=42` },
+			});
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(receivedUrls).toHaveLength(1);
+			expect(JSON.parse(r2.body).url).toBe(`${host}/?id=42`);
+		});
+	});
+
+	describe('Fastify SQLite 永続キャッシュ (phase22.3)', () => {
+		const proxyPort = port + 1;
+		let tempDir: string;
+		let proxyApp: FastifyInstance | null = null;
+
+		beforeEach(() => {
+			tempDir = mkdtempSync(join(osTmpdir(), 'summaly-fastify-sqlite-'));
+		});
+
+		afterEach(async () => {
+			if (proxyApp != null) {
+				await proxyApp.close();
+				proxyApp = null;
+			}
+			vi.restoreAllMocks();
+			rmSync(tempDir, { recursive: true, force: true });
+		});
+
+		test('インスタンス再起動後も SQLite L2 から X-Cache: HIT し、トラッキングパラメータ除去済み URL を返す', async () => {
+			let originHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				originHits++;
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'cache.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true, sqliteCachePath: dbPath });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7&utm_source=a&fbclid=secretA` },
+			});
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			expect(JSON.parse(r1.body).url).toBe(`${host}/?id=7`);
+			const hitsAfter1 = originHits;
+			expect(hitsAfter1).toBeGreaterThanOrEqual(1);
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			// 別インスタンスで同じ sqlitePath を開いて再起動を再現する
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true, sqliteCachePath: dbPath });
+			await proxyApp.listen({ port: proxyPort });
+
+			const r2 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7&utm_medium=b` },
+			});
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(JSON.parse(r2.body).url).toBe(`${host}/?id=7`);
+			expect(originHits).toBe(hitsAfter1);
+
+			// L1 書き戻し後の再リクエストも HIT のまま
+			const r3 = await proxyApp.inject({
+				method: 'GET',
+				url: '/',
+				query: { url: `${host}/?id=7` },
+			});
+			expect(r3.statusCode).toBe(200);
+			expect(r3.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+		});
+
+		test('inMemoryCache: false + sqliteCachePath で SQLite 単独キャッシュとして動作する', async () => {
+			let originHits = 0;
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				originHits++;
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'solo.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r1.statusCode).toBe(200);
+			expect(r1.headers['x-cache']).toBe('MISS');
+			const hitsAfter1 = originHits;
+
+			const r2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r2.statusCode).toBe(200);
+			expect(r2.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r3 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r3.statusCode).toBe(200);
+			expect(r3.headers['x-cache']).toBe('HIT');
+			expect(originHits).toBe(hitsAfter1);
+		});
+
+		test('エラーレスポンスも再起動後に HIT し、cacheErrorMaxAge: 0 では格納されない', async () => {
+			const targetUrl = `http://localhost:${port + 99}/nonexistent`;
+			const dbPath = join(tempDir, 'error.sqlite');
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+				cacheErrorMaxAge: 60,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(r1.statusCode).toBe(500);
+			expect(r1.headers['x-cache']).toBe('MISS');
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+				cacheErrorMaxAge: 60,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(r2.statusCode).toBe(500);
+			expect(r2.headers['x-cache']).toBe('HIT');
+
+			await proxyApp.close();
+			proxyApp = null;
+
+			const zeroDbPath = join(tempDir, 'error-zero.sqlite');
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: zeroDbPath,
+				cacheErrorMaxAge: 0,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const rz1 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(rz1.statusCode).toBe(500);
+			expect(rz1.headers['x-cache']).toBe('MISS');
+
+			const rz2 = await proxyApp.inject({ method: 'GET', url: '/', query: { url: targetUrl } });
+			expect(rz2.statusCode).toBe(500);
+			expect(rz2.headers['x-cache']).toBe('MISS');
+		});
+
+		test('sqliteCachePath 未設定時はファイルを作成せず既存挙動を維持する', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				inFlightDedup: false,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r.statusCode).toBe(200);
+			expect(r.headers['x-cache']).toBeUndefined();
+			expect(readdirSync(tempDir)).toEqual([]);
+		});
+
+		test('破損した SQLite ファイルを指定してもリクエスト処理が継続する', async () => {
+			app = fastify();
+			app.get('/', (_req, reply) => {
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			const dbPath = join(tempDir, 'corrupt.sqlite');
+			fs.writeFileSync(dbPath, 'corrupt', 'utf8');
+			vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, {
+				inMemoryCache: false,
+				sqliteCachePath: dbPath,
+			});
+			await proxyApp.listen({ port: proxyPort });
+
+			const r = await proxyApp.inject({ method: 'GET', url: '/', query: { url: host } });
+			expect(r.statusCode).toBe(200);
+			expect(r.headers['x-cache']).toBe('MISS');
+		});
+
+		test('不正な sqliteCacheMaxEntries は初期化時に RangeError で reject する', async () => {
+			for (const invalid of [0, -1, 1.5]) {
+				const localApp = fastify();
+				await expect(localApp.register(summalyPlugin, {
+					sqliteCachePath: join(tempDir, 'invalid.sqlite'),
+					sqliteCacheMaxEntries: invalid,
+				})).rejects.toThrow(RangeError);
+				await localApp.close();
+			}
+		});
+
+		test('sqliteCachePath 指定時に不正な inMemoryCacheMaxEntries を渡すと ready() が止まらず reject する', async () => {
+			const localApp = fastify();
+			const dbPath = join(tempDir, 'invalid-l1.sqlite');
+			localApp.register(summalyPlugin, {
+				sqliteCachePath: dbPath,
+				inMemoryCache: true,
+				inMemoryCacheMaxEntries: -5,
+			});
+			await expect(localApp.ready()).rejects.toThrow();
+			await localApp.close();
+		});
+
+		test('open() 成功後の setup() throw でも ready() が止まらず reject し、SQLite をクローズする', async () => {
+			const localApp = fastify();
+			const dbPath = join(tempDir, 'setup-throw.sqlite');
+			localApp.get('/', async () => ({ conflict: true }));
+			localApp.register(summalyPlugin, {
+				sqliteCachePath: dbPath,
+			});
+			await expect(localApp.ready()).rejects.toThrow();
+			await localApp.close();
 		});
 	});
 
@@ -2668,6 +3162,36 @@ describe('local tests', () => {
 			const r = await proxyApp!.inject({ method: 'GET', url: '/', query: { url: host } });
 			expect(r.statusCode).toBe(200);
 			expect(r.headers['x-cache']).toBe('MISS');
+		});
+
+		test('トラッキングクエリ違いの並列リクエストは HIT-COALESCED を共有し、summary.url からトラッキングを除去する', async () => {
+			const receivedUrls: string[] = [];
+			app = fastify();
+			app.get('/', async (req, reply) => {
+				receivedUrls.push(req.url);
+				await new Promise(r => setTimeout(r, 200));
+				const content = fs.readFileSync(_dirname + '/htmls/basic.html');
+				reply.header('content-length', content.length);
+				reply.header('content-type', 'text/html');
+				return reply.send(content);
+			});
+			await app.listen({ port });
+
+			proxyApp = fastify();
+			await proxyApp.register(summalyPlugin, { inMemoryCache: true });
+			await proxyApp.listen({ port: proxyPort });
+
+			const responses = await Promise.all([
+				proxyApp.inject({ method: 'GET', url: '/', query: { url: `${host}/?id=1&utm_source=a` } }),
+				proxyApp.inject({ method: 'GET', url: '/', query: { url: `${host}/?utm_source=b&id=1` } }),
+			]);
+			expect(responses.every(r => r.statusCode === 200)).toBe(true);
+			expect(receivedUrls).toHaveLength(1);
+			const cacheHeaders = responses.map(r => r.headers['x-cache']).sort();
+			expect(cacheHeaders).toEqual(['HIT-COALESCED', 'MISS']);
+			for (const res of responses) {
+				expect(JSON.parse(res.body).url).toBe(`${host}/?id=1`);
+			}
 		});
 	});
 
@@ -2954,23 +3478,32 @@ describe('local tests', () => {
 				.rejects.toThrow(/maxSize exceeded/);
 		});
 
-		test('withTimeout が 5 秒経過時に reject し、setTimeout ハンドルを clear する (5層防衛 ④)', async () => {
+		test('withTimeout が指定時間経過時に reject し、finally で clearTimeout を呼ぶ (5層防衛 ④)', async () => {
 			const { withTimeout } = await import('@/utils/got.js');
-			const start = Date.now();
-			// 永遠に解決しない promise を 50ms で timeout
-			await expect(withTimeout(new Promise(() => { /* never resolve */ }), 50, 'unit-test-timeout'))
-				.rejects.toThrow('unit-test-timeout');
-			const elapsed = Date.now() - start;
-			// 50ms ± 余裕で完了することを確認（leak していたらテストプロセスが終わらない）
-			expect(elapsed).toBeLessThan(500);
+			const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+			try {
+				const start = Date.now();
+				// 永遠に解決しない promise を 50ms で timeout
+				await expect(withTimeout(new Promise(() => { /* never resolve */ }), 50, 'unit-test-timeout'))
+					.rejects.toThrow('unit-test-timeout');
+				const elapsed = Date.now() - start;
+				expect(elapsed).toBeLessThan(500);
+				expect(clearSpy).toHaveBeenCalled();
+			} finally {
+				clearSpy.mockRestore();
+			}
 		});
 
-		test('withTimeout が成功時もハンドルを clear する (open handle leak 防止)', async () => {
+		test('withTimeout が成功時も clearTimeout を呼ぶ (open handle leak 防止)', async () => {
 			const { withTimeout } = await import('@/utils/got.js');
-			// 即解決の promise + 長いタイムアウト → finally で clearTimeout
-			const result = await withTimeout(Promise.resolve('ok'), 60_000);
-			expect(result).toBe('ok');
-			// このテスト終了後 vitest が即座に exit すれば leak していない（暗黙確認）
+			const clearSpy = vi.spyOn(globalThis, 'clearTimeout');
+			try {
+				const result = await withTimeout(Promise.resolve('ok'), 60_000);
+				expect(result).toBe('ok');
+				expect(clearSpy).toHaveBeenCalled();
+			} finally {
+				clearSpy.mockRestore();
+			}
 		});
 
 		test('破損 PDF はタイトル取得失敗で hostname にフォールバック (5層防衛 ④ パース失敗)', async () => {
@@ -3191,11 +3724,11 @@ describe('local tests', () => {
 
 		// 各レベルメソッドが呼ばれた回数と引数を記録するシンプルな mock logger。
 		// pino 互換 ('child' を持ち、各レベルメソッド + level プロパティ) が最低限必要。
-		function buildMockLogger() {
+		function buildMockLogger(): FastifyBaseLogger {
 			const recorder = (level: string) => (data: Record<string, unknown>, msg: string) => {
 				logCalls.push({ level, data, msg });
 			};
-			const inst: Record<string, unknown> = {
+			const inst = {
 				level: 'info',
 				fatal: recorder('fatal'),
 				error: recorder('error'),
@@ -3204,19 +3737,15 @@ describe('local tests', () => {
 				debug: recorder('debug'),
 				trace: recorder('trace'),
 				silent: () => {},
+				child: () => inst,
 			};
-			inst.child = () => inst;
-			return inst;
+			return inst as unknown as FastifyBaseLogger;
 		}
 
 		async function bringUpProxy(opts: Parameters<typeof summalyPlugin>[1] = {}) {
-			// Fastify 6 の `loggerInstance` 型は厳格 (FastifyChildLoggerFactory<RawServer, ...>) なので、
-			// テストでは unknown 経由で mock pino を渡す
 			const local = fastify({
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				loggerInstance: buildMockLogger() as any,
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			} as any) as unknown as FastifyInstance;
+				loggerInstance: buildMockLogger(),
+			});
 			await local.register(summalyPlugin, opts);
 			await local.listen({ port: proxyPort });
 			proxyApp = local;
@@ -3269,22 +3798,15 @@ describe('local tests', () => {
 			});
 			await app.listen({ port });
 
-			const local = fastify({
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-				loggerInstance: buildMockLogger() as any,
-				// eslint-disable-next-line @typescript-eslint/no-explicit-any
-			} as any) as unknown as FastifyInstance;
-			await local.register(summalyPlugin, {
+			await bringUpProxy({
 				plugins: [{
 					name: 'test-null',
 					test: (u: URL) => u.pathname === '/null-plugin',
 					summarize: async () => null,
 				}],
 			});
-			await local.listen({ port: proxyPort });
-			proxyApp = local;
 
-			await proxyApp.inject({ method: 'GET', url: '/', query: { url: `${host}/null-plugin` } });
+			await proxyApp!.inject({ method: 'GET', url: '/', query: { url: `${host}/null-plugin` } });
 
 			const errorLogs = logCalls.filter(c => c.msg === 'summaly error');
 			expect(errorLogs).toHaveLength(1);
@@ -3570,25 +4092,27 @@ describe('local tests', () => {
 			expect(attempts).toBe(1);
 		});
 
-		test('1 回目 / 2 回目両方失敗 → 2 回目（最後の）エラーが throw される', async () => {
+		test('champion / challenger 両方失敗 → champion のエラーが優先 throw される (hedged race)', async () => {
 			let attempts = 0;
 			app = fastify();
-			app.get('/page', (_req, reply) => {
+			app.get('/page', (req, reply) => {
 				attempts++;
-				if (attempts === 1) {
-					return reply.status(403).send('blocked');
+				// 並列発火のため到着順に依存せず UA で champion (403) と challenger (429) を確定的に振り分ける
+				const ua = String(req.headers['user-agent'] ?? '');
+				if (ua.includes('Twitterbot')) {
+					return reply.status(429).send('rate limited');
 				}
-				return reply.status(429).send('rate limited');
+				return reply.status(403).send('blocked');
 			});
 			await app.listen({ port });
 
-			// phase18: champion (default UA) error が優先 throw される (cascade 「最後のエラー」ではない)
+			// champion (default UA) の 403 が優先 throw される
 			await expect(summaly(`${host}/page`, {
 				followRedirects: false,
 				fallbackUserAgent: 'Twitterbot/1.0',
 				hedgedThresholdMs: 0, // 並列発火即時化
 			})).rejects.toThrow(/403/);
-			// phase18: champion + fallback_ua が並列発火 → 2 attempts
+			// champion + fallback_ua が並列発火 → 2 attempts
 			expect(attempts).toBe(2);
 		});
 
@@ -3893,6 +4417,107 @@ describe('local tests', () => {
 				const result = enrichWithNijie(summary, $, new URL('https://nijie.info/about.php'));
 				expect(result.thumbnail).toBeNull();
 				expect(result.sensitive).toBeUndefined();
+			});
+
+			test('複数行整形済み JSON-LD の改行を壊さず、文字列内制御文字のみエスケープしてパースできる', async () => {
+				const cheerio = await import('cheerio');
+				const { enrichWithNijie } = await import('@/plugins/nijie.js');
+				const html = `<html><head><script type="application/ld+json">
+{
+  "@type": "ImageObject",
+  "thumbnailUrl": "https://pic.nijie.net/thumb.jpg",
+  "description": "1行目
+2行目"
+}
+</script></head><body></body></html>`;
+				const $ = cheerio.load(html);
+				const result = enrichWithNijie(baseSummary({ description: null, thumbnail: null }), $, new URL('https://nijie.info/view.php?id=1'));
+				expect(result.thumbnail).toBe('https://pic.nijie.net/thumb.jpg');
+				expect(result.description).toBe('1行目\n2行目');
+				expect(result.sensitive).toBe(true);
+			});
+		});
+
+		describe('プラグイン・ユーティリティの境界条件', () => {
+			test('clip は絵文字 (サロゲートペア) の途中で分断しない', async () => {
+				const { clip } = await import('@/utils/clip.js');
+				const clipped = clip('😀😁😂😃😄😅', 3);
+				expect(clipped).toBe('😀😁😂...');
+				expect(/[\uD800-\uDFFF]/.test(clipped.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, ''))).toBe(false);
+			});
+
+			test('KNOWN_SHORT_HOSTS に sqex.to が含まれる', () => {
+				expect(KNOWN_SHORT_HOSTS.has('sqex.to')).toBe(true);
+			});
+
+			test('StatusError.isPermanentError は 408 / 429 を一時エラー (false) として扱う', () => {
+				expect(new StatusError('404', 404).isPermanentError).toBe(true);
+				expect(new StatusError('403', 403).isPermanentError).toBe(true);
+				expect(new StatusError('408', 408).isPermanentError).toBe(false);
+				expect(new StatusError('429', 429).isPermanentError).toBe(false);
+				expect(new StatusError('503', 503).isPermanentError).toBe(false);
+			});
+
+			test('nsfw-card-suppress: medias を伏せ、複数末尾スラッシュも正規化する', async () => {
+				const { applyNsfwCardSuppression, composePlayerUrl } = await import('@/utils/nsfw-card-suppress.js');
+				const s: Summary = {
+					...baseSummary(),
+					medias: ['https://example.com/1.jpg', 'https://example.com/2.jpg'],
+					sensitive: true,
+				};
+				const out = applyNsfwCardSuppression(s, new URL('https://example.com/work/1'), 'https://summaly.example.com///');
+				expect(out.thumbnail).toBeNull();
+				expect(out.medias).toBeUndefined();
+				expect(out.player.url).toBe('https://summaly.example.com/embed?url=https%3A%2F%2Fexample.com%2Fwork%2F1');
+				expect(composePlayerUrl(new URL('https://example.com/w'), 'https://summaly.example.com///')).toBe(
+					'https://summaly.example.com/embed?url=https%3A%2F%2Fexample.com%2Fw',
+				);
+			});
+
+			test('oembed-plugin: width=0 で 0 除算せず、"152px" を数値化し、"100%" は null にする', async () => {
+				const { buildSummaryFromOEmbedResponse } = await import('@/utils/oembed-plugin.js');
+				const zero = buildSummaryFromOEmbedResponse(
+					{ title: 'Zero', html: '<iframe src="https://example.com/embed" width="0" height="0"></iframe>', width: 0, height: 0 },
+					{ defaultSitename: 'Test', icon: 'https://example.com/favicon.ico' },
+				);
+				expect(zero?.player.width).toBeNull();
+				expect(zero?.player.height).toBeNull();
+
+				const pxAndPct = buildSummaryFromOEmbedResponse(
+					{ title: 'Px', html: '<iframe src="https://example.com/embed" width="100%" height="152px"></iframe>', width: 300, height: 152 },
+					{ defaultSitename: 'Test', icon: 'https://example.com/favicon.ico' },
+				);
+				expect(pxAndPct?.player.width).toBeNull();
+				expect(pxAndPct?.player.height).toBe(152);
+			});
+
+			test('nintendo-store / bluesky は skipRedirectResolution === true を宣言している', async () => {
+				const nintendoStore = await import('@/plugins/nintendo-store.js');
+				const bluesky = await import('@/plugins/bluesky.js');
+				expect(nintendoStore.skipRedirectResolution).toBe(true);
+				expect(bluesky.skipRedirectResolution).toBe(true);
+			});
+
+			test('wikipedia.test は /wiki/<title> のみマッチし、トップページや /w/ は除外する', async () => {
+				const wikipedia = await import('@/plugins/wikipedia.js');
+				expect(wikipedia.test(new URL('https://ja.wikipedia.org/wiki/Misskey'))).toBe(true);
+				expect(wikipedia.test(new URL('https://en.m.wikipedia.org/wiki/AC/DC'))).toBe(true);
+				expect(wikipedia.test(new URL('https://ja.wikipedia.org/'))).toBe(false);
+				expect(wikipedia.test(new URL('https://ja.wikipedia.org/wiki/'))).toBe(false);
+				expect(wikipedia.test(new URL('https://ja.wikipedia.org/w/index.php?title=Foo'))).toBe(false);
+			});
+
+			test('google-drive extractOgTitle: アポストロフィ含有タイトルと &amp;quot; の二重デコード防止', async () => {
+				const { extractOgTitle } = await import('@/plugins/google-drive.js');
+				expect(extractOgTitle(`<meta property="og:title" content="Alice's Video.mp4">`)).toBe("Alice's Video.mp4");
+				expect(extractOgTitle(`<meta property="og:title" content="foo &amp;quot; bar">`)).toBe('foo &quot; bar');
+			});
+
+			test('branchio-deeplinks: ハイフン付きサブドメインにマッチする', async () => {
+				const branchio = await import('@/plugins/branchio-deeplinks.js');
+				expect(branchio.test(new URL('https://my-app.app.link/abc'))).toBe(true);
+				expect(branchio.test(new URL('https://spotify.link/abc'))).toBe(true);
+				expect(branchio.test(new URL('https://app.link/abc'))).toBe(false);
 			});
 		});
 	});

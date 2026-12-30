@@ -27,11 +27,23 @@ export interface SummalyPlugin {
 	skipRedirectResolution?: boolean;
 
 	/**
+	 * `summarize` が WAF 系の取得エラー (bot block・タイムアウト・接続断) で終わったとき、
+	 * Browser Run (`browserRender` 設定) で元のページを描画し直すかどうか。省略時は `false`。
+	 *
+	 * 救えた結果はプラグインの結果ではなく、汎用パス (`parseGeneral`) の結果になる
+	 * (player などプラグイン固有の欄は付かない)。救えなかったホストは Browser Run のネガティブキャッシュに入る。
+	 *
+	 * NSFW の制御 (`sensitive`・カード抑制) を持つプラグインや、URL ごとに救える・救えないが混ざるホストでは
+	 * 有効にしないこと。採用の基準は docs/Plugins.md を参照。
+	 */
+	browserRenderOnFetchError?: boolean;
+
+	/**
 	 * **`/embed` エンドポイント用 HTML 生成**。
 	 *
 	 * 実装すると summaly Fastify モードが `GET /embed?url=<URL>` にマッチした URL に対して、
 	 * 本関数の HTML をレスポンスとして返すようになる。プラグインが `test(url) === true`
-	 * かつ `renderEmbed` を実装し、かつ `[embed].allowedPlugins` に含まれている場合のみ有効。
+	 * かつ `renderEmbed` を実装し、かつ `embedConfig.allowedPlugins` (`[plugins].allowed` から自動導出) に含まれている場合のみ有効。
 	 *
 	 * **XSS / CSP 設計の契約**:
 	 * - 戻り値の `body` は **完全な HTML5 ドキュメント** (`<!DOCTYPE html>...</html>`)

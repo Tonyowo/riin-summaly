@@ -1,10 +1,22 @@
 import pluginMisskey from '@misskey-dev/eslint-plugin';
 import tsParser from '@typescript-eslint/parser';
+import { commentHygienePlugin } from './scripts/eslint-plugin-comment-hygiene.mjs';
+
+const COMMENT_HYGIENE_ERROR_RULES = {
+	'comment-hygiene/no-worklog-markers': 'error',
+	'comment-hygiene/no-history-narrative': 'error',
+	'comment-hygiene/no-multiple-phase-refs': 'error',
+	'comment-hygiene/max-block-lines': 'error',
+};
 
 //@ts-check
 /** @type {import('eslint').Linter.Config[]}  */
 export default [ // eslint-disable-line import/no-default-export
-	...pluginMisskey.configs['recommended'],
+	// bin/ と dev/ は型チェック付き推奨ルール対象外にし、後段で comment-hygiene/* のみ適用する
+	...pluginMisskey.configs['recommended'].map(config => ({
+		...config,
+		ignores: [...(config.ignores ?? []), 'bin/**', 'dev/**'],
+	})),
 	{
 		ignores: [
 			'**/node_modules',
@@ -14,26 +26,45 @@ export default [ // eslint-disable-line import/no-default-export
 			'tsdown.config.ts',
 			'test',
 			'worktrees',
-			'dev',
-			'bin',
+			'dev/public',
 			// Cloudflare Workers proxy (phase12.1) — 独立 tsconfig + workers-types を使うため
 			// メイン eslint の対象外（Worker 側の lint は将来 wrangler 提供の biome に任せる想定）
 			'tools',
 		],
 	},
 	{
-		files: ['**/*.ts', '**/*.tsx'],
+		files: ['src/**/*.ts', 'src/**/*.tsx'],
+		plugins: {
+			'comment-hygiene': commentHygienePlugin,
+		},
 		languageOptions: {
 			parserOptions: {
 				parser: tsParser,
-				project: ['./tsconfig.json', './test/tsconfig.json'],
+				project: ['./tsconfig.json'],
 				sourceType: 'module',
-				tsConfigRootDir: import.meta.dirname,
+				tsconfigRootDir: import.meta.dirname,
 			},
 		},
 		rules: {
 			// 空文字でもフォールバックしたいので無効
 			'@typescript-eslint/prefer-nullish-coalescing': 'off',
+			...COMMENT_HYGIENE_ERROR_RULES,
+		},
+	},
+	{
+		// bin/ と dev/ には project なしの軽量パースで comment-hygiene/* ルールのみ適用する
+		files: ['bin/**/*.ts', 'dev/**/*.ts'],
+		plugins: {
+			'comment-hygiene': commentHygienePlugin,
+		},
+		languageOptions: {
+			parser: tsParser,
+			parserOptions: {
+				sourceType: 'module',
+			},
+		},
+		rules: {
+			...COMMENT_HYGIENE_ERROR_RULES,
 		},
 	},
 	{

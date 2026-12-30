@@ -27,6 +27,14 @@ summaly のプラグインシステムと、組み込みプラグインの仕様
   - [dmm (FANZA)](#dmm-fanza)
   - [google-drive](#google-drive)
   - [shazam](#shazam)
+  - [vimeo](#vimeo)
+  - [soundcloud](#soundcloud)
+  - [speakerdeck](#speakerdeck)
+  - [reddit](#reddit)
+  - [flickr](#flickr)
+  - [syosetu (小説家になろう)](#syosetu-小説家になろう)
+  - [kakuyomu (カクヨム)](#kakuyomu-カクヨム)
+  - [nitori (ニトリネット)](#nitori-ニトリネット--default-disable-fail-mode-j)
 - [カスタムプラグインの書き方](#カスタムプラグインの書き方)
 - [共通ユーティリティ](#共通ユーティリティ)
 
@@ -52,18 +60,39 @@ interface SummalyPlugin {
    *  (短縮 URL でない、リダイレクト不要) のケースで HEAD probe が timeout で空回りする純損失を回避。
    *  短縮 URL を扱うプラグイン (`amazon` の `amzn.asia` / `branchio-deeplinks` 等) では絶対に true にしないこと。 */
   skipRedirectResolution?: boolean;
+
+  /** `summarize` が WAF 系の取得エラー (bot block・タイムアウト・接続断) で終わったとき、
+   *  Browser Run (`browserRender`) で元のページを描画し直すかどうか。省略時は `false`。
+   *  詳細は下記「取得エラー時の Browser Run（`browserRenderOnFetchError`）」を参照。 */
+  browserRenderOnFetchError?: boolean;
+
+  /** `/embed?url=<URL>` 用 HTML を返すオプションハンドラ (Fastify モード)。 */
+  renderEmbed?: (url: URL, opts?: GeneralScrapingOptions) => Promise<EmbedRenderResult>;
 }
 ```
 
-`Summary` 型は [README.md](../README.md#summalyresult) の `Omit<SummalyResult, "url">` を参照。
+`Summary` 型は [Library.md](Library.md#summalyresult) の `Omit<SummalyResult, "url">` を参照。
+
+### 取得エラー時の Browser Run（`browserRenderOnFetchError`）
+
+`browserRenderOnFetchError: true` を宣言したプラグインは、`summarize` が例外で終わり、その種別が Browser Run の許可リスト（`bot_blocked`・`timeout`・`connection_dropped`。`404`・`410` などの確定的な失敗と `429` は除く）に当たるとき、ユーザーが貼った URL（`actualUrl`）を Browser Run で描画し直します。救えることを確かめたプラグインなので、プラグインに一致しない URL と違って 2 回目の取得エラーまで待たず、1 回目から描画します。予算・ネガティブキャッシュはプラグインに一致しない URL と同じです（`browserRender` が有効なときだけ。条件は [SETUP.md](SETUP.md#cloudflare-browser-run-フォールバック-browser_renderオプトイン) を参照）。`summarize` が `null` を返したとき（`failed summarize`）は描画しません。
+
+- 救えた結果は、プラグインの結果ではなく汎用パス（`parseGeneral`）の結果になります。player などプラグイン固有の欄は付かず、プラグイン内部の URL の正規化も通りません
+- 救えなかったホストは Browser Run のネガティブキャッシュ（ホスト単位）に入り、以後はしばらく描画しません。取得エラーのあとの描画で続けて救えたホストは、通常の経路を試さずに Browser Run に直行します
+- 次の基準をすべて満たすプラグインだけ `true` にしてください
+  1. ページそのものに OGP があり、プラグインの取得が WAF で弾かれうる
+  2. プラグインが NSFW の制御（`sensitive: true`・カード抑制）を持たない。汎用の結果に抜けるとマスクなしで出るため
+  3. プラグイン固有の約束事（player を付けない、特定の通信を避けるなど）を、汎用の結果で壊さない
+  4. ホスト単位で、救えるかどうかがそろう（鍵アカウント・削除済み・ログイン壁などで URL ごとに結果が変わるホストでは、1 件の失敗でホスト全体が止まる）
+  5. 描画する URL がプラグインの正規化とずれない
 
 マッチング・ディスパッチの流れ
 ----------------------------------------------------------------
 
 `summaly(url, opts)` の処理順:
 
-1. **初期 URL でプラグインを事前マッチング**: `skipRedirectResolution = true` を宣言したプラグインが初期 URL にマッチする場合は、次ステップの `resolveRedirect` をスキップする (phase12.5)
-2. `opts.followRedirects` が true、または URL のホストが `KNOWN_SHORT_HOSTS`（`youtu.be` / `amzn.asia` / `amzn.to` / `a.co` / `t.co` / `bit.ly` 等）に含まれるなら **`resolveRedirect()`** でリダイレクトを解決 (ステップ 1 でスキップが宣言されていなければ):
+1. **初期 URL でプラグインを事前マッチング**: `skipRedirectResolution = true` を宣言したプラグインが初期 URL にマッチする場合は、次ステップの `resolveRedirect` をスキップする
+2. `opts.followRedirects` が true、または URL のホストが `KNOWN_SHORT_HOSTS`（`youtu.be` / `amzn.asia` / `amzn.to` / `a.co` / `w.wiki` / `spotify.link` / `sqex.to`。一般的な `bit.ly` / `t.co` は SSRF 拡大防止のため除外）に含まれるなら **`resolveRedirect()`** でリダイレクトを解決 (ステップ 1 でスキップが宣言されていなければ):
    - まず HEAD を試す（軽量、body を受信しない）
    - HEAD が失敗した場合は GET に fallback (`Range: bytes=0-0` で body 受信を最小化)。`amzn.asia` のように HEAD に 404 を返すが GET には 301 を返すサーバ向け (phase9.1)
    - どちらも失敗した場合は元の URL のまま続行
@@ -131,7 +160,7 @@ interface SummalyPlugin {
 
 | 項目 | 内容 |
 |:--|:--|
-| マッチ | `(www\|m).youtube.com/{watch,v,playlist,shorts}`、`youtube.com/...`（裸ドメイン）、`youtu.be/<id>` |
+| マッチ | `(www\|m).youtube.com/{watch,v,playlist,shorts,live}`、`youtube.com/...`（裸ドメイン）、`youtu.be/<id>` |
 | 取得方法 | `https://www.youtube.com/oembed?url=<encodeURIComponent(url.href)>` を `getJson` で 1 リクエスト取得 |
 | 検証 | `j.type === 'video'` かつ `j.html` 内 iframe の `src` が `https:` プロトコルであること（`new URL(src).protocol` で厳密チェック） |
 | 抽出フィールド | `title` / `thumbnail` / `player.{url,width,height}` を oEmbed から、`player.allow` は固定の [`PLAYER_ALLOW_OEMBED`](#共通ユーティリティ) |
@@ -157,21 +186,16 @@ interface SummalyPlugin {
 
 実装: [src/plugins/twitter.ts](../src/plugins/twitter.ts)
 
-> ⚠ **メンテナンス要注意プラグイン**: X 内部 CDN (`cdn.syndication.twimg.com`、公開 API ではない) と公式 widget の token 算出ロジックを逆算して利用しているため、**X 側仕様変更で予告なく壊れる**。動作不要なら `allowedPlugins` から `twitter` を除外してください。元実装は mei23 fork ([worktrees/mei-summaly/src/plugins/twitter.ts](../worktrees/mei-summaly/src/plugins/twitter.ts))。
-
 | 項目 | 内容 |
 |:--|:--|
 | マッチ | `(twitter\|x).com/<user>/status/<id>` のみ（プロフィール / リスト等は対象外） |
-| 取得方法 | `https://cdn.syndication.twimg.com/tweet-result?id=<id>&token=<token>&lang=en` を `getJson` で取得（referer に `https://platform.twitter.com/embed/index.html` を指定して anti-abuse 通過率を上げる） |
-| token 算出 | `(Number(id) / 1e15) * Math.PI` を 36 進数化し `0` と `.` を除去（公式 widget の minified JS を逆算した黒魔術） |
-| description | `text` から `entities.media[0].indices[0]` で本文末尾の t.co 短縮 URL を切り落とす |
-| thumbnail | `video.poster` → `photos[0].url` → `user.profile_image_url_https`（`_normal.` を除去してオリジナル）の優先順位 |
-| medias | `photos[*].url` を全て返す（複数画像ツイートの全画像表示用） |
-| player | **常に null**。Misskey 側に「ポストを展開する」機能があり、summaly が iframe player を返すと表示が二重化するため返さない（mei23 オリジナル準拠） |
-| sitename | 固定値 `'X'` |
-| sensitive | `j.possibly_sensitive ?? false` |
-| 固定値 | `icon: 'https://abs.twimg.com/favicons/twitter.3.ico'` |
-| ヘルパ export | `buildSummary(id, json): Summary \| null`、`calcToken(idStr): string` |
+| 取得方法 | `scpaping` に `pinnedUserAgent: TWITTER_BOT_UA` (`Twitterbot/1.0`) を渡す。X は `SummalyBot` UA には OGP を返さない。HTML にある `publish.x.com/oembed` への `<link>` は、結果を使わない取得を避けるため `parseGeneral` の前に消す |
+| 抽出フィールド | `parseGeneral` 経由（OG / Twitter Card 標準）。`title` は `lang` に応じた表記になる |
+| thumbnail | 投稿の画像。複数画像の投稿は X が合成した 1 枚、画像なしの投稿はアバター |
+| sensitive | X が付ける `<meta name="rating" content="adult">` で判定。このとき画像はアバターに、メディア付き投稿の本文は年齢制限の案内文に、X 側で差し替えられる |
+| player | **常に null**。Misskey 側に「ポストを展開する」機能があり、iframe player を返すと表示が二重化するため |
+| 固定値 | `icon: 'https://abs.twimg.com/favicons/twitter.3.ico'`、`sitename: 'X'` |
+| エラー | 存在しない投稿は X が 404 を返し、そのままエラーになる |
 
 ### dlsite
 
@@ -264,10 +288,11 @@ interface SummalyPlugin {
 |:--|:--|
 | マッチ | `(?:www\.)?yodobashi\.com` (anchored) |
 | 取得方法 | `scpaping()` → `parseGeneral()`。**経路学習キャッシュ + bootstrap で curl_cffi 直行**: `data/domain-strategy-bootstrap.jsonl` に `yodobashi.com → curl_cffi` エントリが入っているため Fastify モードで cache 有効なら scpaping 冒頭の cache hit fast path で curl_cffi が直接呼ばれる。さらに `skipRedirectResolution = true` で `summaly()` 冒頭の HEAD/GET probe をスキップ (TLS 切断する HEAD の空回り回避) |
+| 取得エラー時の Browser Run | `browserRenderOnFetchError = true`。curl_cffi でも弾かれたとき（タイムアウト・HTTP/2 の切断）は、`browserRender` が有効なら商品ページを Browser Run で描画する（phase24.8 Step 1 の実測で og:title・og:description・og:image が取れた。1 回 2〜3 秒）。救えた結果は汎用パスの結果で、title は「ヨドバシ.com - 商品名 通販」になる |
 | 抽出フィールド | `parseGeneral` 経由 (OG / Twitter Card 標準) |
 | 背景 | yodobashi は **TLS / HTTP/2 レイヤで bot を能動切断**する。Vultr Tokyo IP は `category: "timeout"`、ローカル MacOS は `HTTP/2 stream INTERNAL_ERROR` (即時 RST、time<0.05s) で SummalyBot / ブラウザ UA / 各種 SNS bot UA すべて弾かれる (skill `/url-preview-check` の Phase 3 fail mode H)。HEAD probe も同じく TLS 切断で空回りするため、URL が終端確定 (短縮 URL でない) であることを利用して `skipRedirectResolution = true` で probe 自体をスキップする (本番実証 21 秒 → 数秒に短縮、phase12.5 followup #2) |
 | なぜ curl_cffi なのか | **CF Workers fetch も TLS フィンガープリント固定**なので yodobashi 側で構造的に弾かれる。curl_cffi (libcurl-impersonate) で Chrome の TLS フィンガープリント (JA3) を偽装することだけが正解 (phase12.4 → phase12.5 で確認) |
-| 運用要件 | production server に `uv` + `tools/curl-cffi-fetcher/` の `uv sync` 必須。`config.toml` の `[scraping.curl_cffi]` で `enabled = true` + `domains = ["yodobashi.com"]`、`[scraping.strategy_cache]` で `enabled = true` (デフォルト)。curl_cffi 未設定なら cache fast path がゲート不通過で通常 scpaping にフォールスルー (= 失敗するが破壊的ではない) |
+| 運用要件 | production server に `uv` + `tools/curl-cffi-fetcher/` の `uv sync` 必須。`config.toml` の `[scraping.curl_cffi]` で `enabled = true`、`[scraping.strategy_cache]` で `enabled = true` (`domains` 設定は廃止済み)。curl_cffi 未設定なら hedged race で中立スキップされる |
 | 実証 | 本番 (riinswork.space) で `https://www.yodobashi.com/product/100000001009727358/` のプレビュー取得確認 (2026-05-06、phase12.5 Step 2 完了後) |
 
 ### sqex
@@ -281,7 +306,7 @@ interface SummalyPlugin {
 | 抽出フィールド | `parseGeneral` 経由 (OG / Twitter Card 標準) |
 | 背景 | Square Enix e-STORE はデータセンター IP レンジ全般を CDN 段で広く弾く。Vultr Tokyo IP からは **HTTP/200 + `text/html;charset=utf-8` + 正規 404 ページボディ** が返ってくるため、`got` レイヤでは何のエラーも発生しない (= phase12.1 の `getResponseWithProxyFallback` のエラー発火型では救援できない、新パターン)。サーバ HTML には完璧な OGP (`og:title` / `og:description` / `og:image` / `og:site_name`) が入っているので、proxy 経由で IP を変えれば取得できる |
 | 短縮 URL | `sqex.to/<id>` は HEAD で `store.jp.square-enix.com/...` に正常解決可能 (CloudFront 経由)。`summaly()` 冒頭の resolveRedirect で展開 → このプラグインがマッチ |
-| 運用要件 | `[scraping.proxy]` で `enabled = true` + `domains` に `store.jp.square-enix.com` を含む。CF Worker (`tools/cf-proxy-worker/wrangler.toml`) の `ALLOWED_DOMAINS` にも同 host 必須。`[scraping.strategy_cache]` で `enabled = true` (デフォルト)。proxy が未設定な環境では cache fast path がゲート不通過で通常段階に fallthrough (= 404 ページが返る) |
+| 運用要件 | `[scraping.proxy]` で `enabled = true`、`[scraping.strategy_cache]` で `enabled = true` (`domains` 設定と Worker `ALLOWED_DOMAINS` は廃止済み)。proxy が未設定な環境では hedged race で中立スキップされる |
 
 ### dmm (FANZA)
 
@@ -299,7 +324,7 @@ interface SummalyPlugin {
 | 倫理判断 | `nintendo-store` と同じ。DMM が SNS bot UA を allowlist している = OGP を share させたい意思がある (= UA 偽装ではなく share 用導線に乗る使い方) |
 | UA の指定 | `nintendo-store` と同じ (`pinnedUserAgent: FACEBOOK_BOT_UA` で固定する) |
 | 運用要件 | NSFW 慣例で両 config example の `[plugins].allowed` に `# "dmm",` (コメントアウト) で並べる。デプロイ運用者が明示的にオプトインしなければ起動しない。`[plugins].allowed` で `"dmm"` を有効化すると `[embed].allowedPlugins` の auto-fill (phase16.3) で embed も自動的に有効化される |
-| pure 関数 export | `composeEmbedHtml({ title, description, thumbnail, sitename })` をテスト容易性のため pure 関数として export (XSS 防御テスト含む 9 件のユニットテストを担保) |
+| 共通ヘルパ | `applyNsfwCardSuppression` (`src/utils/nsfw-card-suppress.ts`) / `composeNsfwEmbedHtml`・`buildNsfwEmbedResult` (`src/utils/nsfw-embed-html.ts`) を他 NSFW プラグインと共有 |
 
 ### google-drive
 
@@ -318,8 +343,23 @@ interface SummalyPlugin {
 | `/preview` の汎用性 | Google の `/preview` は動画・PDF・画像・Google Docs すべてをレンダリングするため、URL から file 種別を判定する必要がない (Drive は URL に種別を露出しない)。同一コードで全種別をカバー |
 | `skipRedirectResolution` の必要性 | `/view` URL は `summaly()` 冒頭の HEAD probe (`SummalyBot` UA) でログインゲートにリダイレクトされうる。本プラグインは scrape せず URL から player を組み立てるだけなので probe 先は無関係だが、probe が別ホストへ飛んで `test()` が外れ汎用パスに落ちるのを防ぐため `skipRedirectResolution = true` を宣言 (純損失なし) |
 | 非公開 file の扱い | summaly は file の公開状態を検証しない (匿名 API が無いため不可能)。非公開 file の player URL を返すと iframe 内で Google がログイン要求を表示する (Google 側の正常動作、情報漏洩リスクなし) |
-| Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う。将来 Playwright モード (phase15.1) 導入後に「`og:image` カバー画像を thumbnail に出す card 表示のみ (player なし)」で再検討する余地あり |
-| 運用要件 | 両 config example の `[plugins].allowed` に `"google-drive"` (アクティブ形式、NSFW ではない)。embed エンドポイントは使わない (`renderEmbed` 未実装、player iframe は Drive 自身の `/preview` を直接指す) |
+| Google フォト非対応 | `photos.google.com` は `X-Frame-Options: SAMEORIGIN` を返すため第三者サイト (Misskey) の iframe には**構造的に**表示できない (実機確認 2026-06-01)。本プラグインは Drive のみを扱う（Playwright 計画 `phase15.1` は取り下げ済み） |
+| 運用要件 | 両 config example の `[plugins].allowed` に `"google-drive"` (アクティブ形式、NSFW ではない)。`[embed].enabled = true` + `publicUrl` 設定時は `renderEmbed` 経由の CSS scale ラッパーで描画され、未設定時は Drive `/preview` 直リンクへフォールバックする |
+
+### vimeo / soundcloud / speakerdeck / reddit / flickr
+
+実装: [src/plugins/vimeo.ts](../src/plugins/vimeo.ts) / [src/plugins/soundcloud.ts](../src/plugins/soundcloud.ts) / [src/plugins/speakerdeck.ts](../src/plugins/speakerdeck.ts) / [src/plugins/reddit.ts](../src/plugins/reddit.ts) / [src/plugins/flickr.ts](../src/plugins/flickr.ts)（共通ファクトリ `createOEmbedPlugin`）
+
+| プラグイン | マッチ | 取得元 oEmbed エンドポイント | player / 備考 |
+|:--|:--|:--|:--|
+| `vimeo` | `(www.)?vimeo.com/<id>`（`channels` / `groups` / `album` / `manage/videos` 含む） | `https://vimeo.com/api/oembed.json` | `type: video`、`allowedIframeHosts: ['player.vimeo.com']` |
+| `soundcloud` | `(www\|m.)?soundcloud.com/<user>/<track>`（予約・一覧パス除外） | `https://soundcloud.com/oembed?format=json` | `type: rich`、`allowedIframeHosts: ['w.soundcloud.com']`、`width: "100%"` は `null`（固定高さ） |
+| `speakerdeck` | `(www.)?speakerdeck.com/<user>/<deck>`（予約・一覧パス除外） | `https://speakerdeck.com/oembed.json` | `type: rich`、`allowedIframeHosts: ['speakerdeck.com']` |
+| `reddit` | `(www\|old.)?reddit.com/r/<sub>/comments/<id>` | `https://www.reddit.com/oembed` | `allowPlayer: false`（`blockquote` 型のためカード専用、`author_name` を `description` へ） |
+| `flickr` | `(www.)?flickr.com/photos/<user>/<id>` | `https://www.flickr.com/services/oembed/?format=json` | `allowPlayer: false`（`type: photo` のカード専用、高解像度 `url` を `thumbnail` へ） |
+
+いずれも `skipRedirectResolution = true` を宣言し、HTML 本体の取得を省略して 1 リクエストで処理します。`allowedIframeHosts` に一致しない iframe `src` は安全のため `null` として拒否します。
+oEmbed には NSFW 情報がないため、これらのプラグインでは `sensitive` は常に `false` になります。
 
 ### shazam
 
@@ -347,7 +387,7 @@ interface SummalyPlugin {
 | R-18 | `novel18.syosetu.com` ドメインで `sensitive: true` + sitename `'ノクターンノベルズ / ムーンライトノベルズ'` に切替。API も `/novel18api/` に切替。R-18 API は `biggenre`/`genre`/`isr15` を返さない仕様のため、embed の meta 行ではジャンルを省略 |
 | 年齢確認ゲート | R-18 ドメインへの通常 GET は 302 で `https://nl.syosetu.com/redirect/ageauth/?url=<encoded>&hash=...` にリダイレクトされる。**対策 1**: `export const skipRedirectResolution = true` で HEAD probe をスキップし原 URL で API 直叩き経路に乗せる。**対策 2** (defense-in-depth): `unwrapAgeAuthUrl()` で ageauth URL を `?url=` パラメータから元 URL に unwrap (test() / extractNcodeAndR18 / summarize の冒頭で実行) |
 | ジャンル ID | `src/utils/syosetu-genres.ts` の `BIG_GENRE_NAMES` / `GENRE_NAMES` で大ジャンル + ジャンル ID → 表示名を変換。未知 ID は `'その他'` フォールバック |
-| 運用要件 | Fastify モードで `[plugins].allowed` に `"syosetu"`、embed 機能を使う場合は `[server].publicUrl` (https only) + `[embed].enabled = true` + `allowedPlugins = ["syosetu"]` 設定。library mode では player.url=null で card style のみ動作 |
+| 運用要件 | Fastify モードで `[plugins].allowed` に `"syosetu"`、embed 機能を使う場合は `[embed].enabled = true` + `[embed].publicUrl` (https only) を設定（`allowedPlugins` は自動構成）。library mode では player.url=null で card style のみ動作 |
 | 実装メモ | `n[0-9]+[a-z][0-9a-z]*` の正規表現で `/novelview/` `/ncode/` 等の他パスを構造的に除外。chapter URL の本文取得は API に存在しないため作品見出しと同じ Summary を返す。HTML フォールバック経路 (API allcount=0) では `noveltype` / `end` を取らない (連載中作品でも HTML に「最終エピソード掲載日」が表示されるためラベル差で連載/完結を区別不能、誤推定を避けて省略) |
 
 ### kakuyomu (カクヨム)
@@ -365,7 +405,7 @@ interface SummalyPlugin {
 | R-18 / sensitive | `Work.isSexual === true` で `sensitive: true` を返す。`isCruel` / `isViolent` は description にマーカー表示するが sensitive flag には含めない (なろう基準と揃える) |
 | ジャンル enum | `src/utils/kakuyomu-genres.ts` の `GENRE_NAMES` で `LOVE_STORY` / `FANTASY` / `SF` 等 → 日本語表示名を変換。未知 enum は `'その他'` フォールバック (本番ログから収集して都度補強) |
 | chapter URL の扱い | episode URL でも作品トップ (`/works/<id>`) から Work data を取得。episode 個別 HTML を別途叩いて `og:title` (= `<EpisodeTitle> - <WorkTitle> - カクヨム`) から各話タイトルだけ抽出し、card description 末尾に「`/ <各話タイトル>`」を付与 (なろう phase13.1 chapter 対応と同パターン) |
-| 運用要件 | Fastify モードで `[plugins].allowed` に `"kakuyomu"`、embed 機能を使う場合は `[server].publicUrl` (https only) + `[embed].enabled = true` + `allowedPlugins = ["kakuyomu"]` (or syosetu と併記) 設定。library mode では player.url=null で card style のみ動作 |
+| 運用要件 | Fastify モードで `[plugins].allowed` に `"kakuyomu"`、embed 機能を使う場合は `[embed].enabled = true` + `[embed].publicUrl` (https only) を設定（`allowedPlugins` は自動構成）。library mode では player.url=null で card style のみ動作 |
 | 実装メモ | Apollo state は深いネストを持つため `findWorkInApolloState` / `lookupAuthorName` で再帰探索 + `WeakSet` 循環参照ガード。`__NEXT_DATA__` の構造変更で parse 不能になったらプラグインが null を返すので最終的に汎用 OGP 経路にフォールバック (kakuyomu.jp の OGP は完備) |
 
 ### nitori (ニトリネット) ※ Default disable (fail mode J)
@@ -376,14 +416,15 @@ interface SummalyPlugin {
 |:--|:--|
 | **運用注意** | ⚠️ **datacenter IP 全般 block (fail mode J) のため Vultr 等の VPS で運用する Fastify モードでは機能しない**。家庭用 IP / library 直接利用者は引き続き使える。両 config example の `[plugins].allowed` からは既定で外す (コメントアウト形式)。詳細は [knowhow/spa-dynamic-ogp-unfixable.md](knowhow/spa-dynamic-ogp-unfixable.md) の fail mode J セクション |
 | マッチ | `(?:www\.)?nitori-net\.jp` (anchored) + path `/ec/product/<sku>/?` (商品詳細ページ固定形) |
-| 取得方法 | **公式 SAP Commerce OCC API** (`/occ/v2/nitorinet/nitori/products/<sku>?handleError=true&lang=ja&curr=JPY`) を **`viaCurlCffi` (libcurl-impersonate) 経由で直叩き**。HTML scraping ではない (商品 HTML は SPA shell でサーバ側 OGP が無い、いわゆる fail mode I) |
+| 取得方法 | **公式 SAP Commerce OCC API** (`/occ/v2/nitorinet/nitori/products/<sku>?handleError=true&lang=ja&curr=JPY`) を、`home_relay` 有効時は **`viaHomeRelay`（優先、毎回使用）**、無効時は **`viaCurlCffi`** 経由で直叩き。HTML scraping ではない (商品 HTML は SPA shell でサーバ側 OGP が無い、いわゆる fail mode I) |
+| 取得エラー時の Browser Run | `browserRenderOnFetchError = true`。商品 API が WAF に弾かれたとき（curl のタイムアウト・HTTP/2 の切断）は、`browserRender` が有効なら商品ページを Browser Run で描画する。商品ページは JS で OGP を入れる SPA だが、ブラウザで描画すれば og:title・og:description・og:image が取れる（phase24.8 Step 1 の実測、1 回 2〜3 秒）。救えた結果は汎用パスの結果になる。続けて救えると、API を試さずに Browser Run に直行する |
 | 経路必須性 | ニトリは **TLS layer + UA layer + ASN layer の三重 bot block** + **JS 動的 OGP 注入** という四重壁。HTML / JSON API ともに `SummalyBot` / `facebookexternalhit` / `Twitterbot` どの UA でも HTTP/2 INTERNAL_ERROR で TLS 切断される。家庭用 IP で Chrome JA3 を curl_cffi で偽装すれば通るが、datacenter IP (Vultr / CF Workers AS13335 等) は ASN-based でも block される |
 | 抽出フィールド | API レスポンスの `skuData.name` (title) / `skuData.productDescription` (HTML strip → 300 文字 clip) / `skuData.mediasList[0]` (type=image) (thumbnail) / `brand.imageUrl` (icon) / `brand.name` (sitename, 通常 `"ニトリ"`) を採用 |
 | エラーハンドリング | `error.errorCode === 'INVALID_PRODUCT'` (存在しない SKU) は `StatusError(404)` を throw → `category: 'not_found'` に分類されて parse failure 集約から除外。`skuData.name` 欠如 (API 仕様変更) は `Error('failed summarize: ...')` で可視化 |
 | `skipRedirectResolution` | `true`。HEAD probe も TLS layer で切断されるため、`resolveRedirect` 段の 20 秒空回りを構造的に回避 (yodobashi と同じ理由) |
-| 運用要件 (家庭 IP / library) | `[plugins].allowed` で `"nitori"` を有効化 (両 config example では既定でコメントアウト) + `[scraping.curl_cffi]` で `enabled = true` + `tools/curl-cffi-fetcher/` の `uv sync` 完了 + bootstrap.jsonl に `nitori-net.jp → curl_cffi` を運用者が手動追加 (Followup #2 で削除済、必要時に手動復活)。Library 直接利用なら `opts.curlCffiFallback` を渡す。curl_cffi 設定不備時はプラグインが明示エラーを throw する設計 (silent fail を避ける) |
-| 設計判断 | yodobashi/sqex は `scpaping` 経由 + 経路学習キャッシュで cache hit fast path を使うが、ニトリは **JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無く、経路が curl_cffi に一意確定する** ため `viaCurlCffi` 直接呼びの個別 hardcode 方式を採用。`getJson` 統合は phase15.5 (仮) で別途検討 |
-| Plan B (将来) | Playwright モード ([phase15.1](plans/phase15.1-playwright-fallback.md)) でブラウザフィンガープリントの完全再現を試みる、別 ASN datacenter VPS、residential proxy 商用サービス連携、のいずれか。Followup #1 で実装した curl_cffi CLI `--header` 機構は他の JSON API ケース用に資産として残る |
+| 運用要件 | `[plugins].allowed` で `"nitori"` を有効化 (両 config example では既定でコメントアウト)。本番 VPS からは `[scraping.home_relay]`（自宅回線リレー、詳細: [SETUP.md](SETUP.md#自宅回線リレー-home_relayオプトイン)）を有効化すると `onlyOnFallback` に関わらず毎回 `home_relay` を優先利用する。家庭用 IP / library 直接利用なら `[scraping.curl_cffi]`（`opts.curlCffiFallback`）のみでも可。設定不備時は明示エラーを throw する |
+| 設計判断 | yodobashi/sqex は `scpaping` 経由 + 経路学習キャッシュで cache hit fast path を使うが、ニトリは **JSON API のため `getJson` (経路学習キャッシュ非統合) しか選択肢が無い** ため `viaHomeRelay` / `viaCurlCffi` を直接呼ぶ構成を採用 |
+| 代替経路 | Playwright 計画 ([phase15.1](plans/phase15.1-playwright-fallback.md)) は取り下げ済み。現在は自宅回線リレー (`home_relay`) と Cloudflare Browser Run (`browser_render`) で救援可能 |
 
 カスタムプラグインの書き方
 ----------------------------------------------------------------
@@ -452,7 +493,7 @@ const myPlugin: SummalyPlugin = {
 - `body` のサイズは 512KB 上限 (越えると 500)
 
 **運用**:
-- Fastify モードの `[embed].enabled = true` + `allowedPlugins` に plugin name を含める必要あり
+- Fastify モードの `[embed].enabled = true` + `[embed].publicUrl` を設定すると、`[plugins].allowed` に含まれる `renderEmbed` 実装プラグインが自動的に有効化される
 - カスタムプラグイン (opts.plugins 経由) は **`/embed` 経由では呼ばれない** (組み込みプラグインのみ dispatch 対象)。カスタムサイトで embed が必要なら fork でビルドすること
 
 ### 設計指針
@@ -479,9 +520,14 @@ const myPlugin: SummalyPlugin = {
 | `getJson(url, referer?, opts?)` | [src/utils/got.ts](../src/utils/got.ts) | JSON エンドポイント取得。SSRF ガードを `getResponse` 経由で継承、`typeFilter` で `application/json` 系を強制 |
 | `parseGeneral(url, scpapingResult)` | [src/general.ts](../src/general.ts) | OG / Twitter Card / oEmbed の汎用抽出ロジック |
 | `general(url, opts)` | [src/general.ts](../src/general.ts) | `scpaping → parseGeneral` のショートカット |
-| `BROWSER_UA` | [src/utils/user-agents.ts](../src/utils/user-agents.ts) | サイト固有プラグインで Chrome UA を上書きしたいとき |
+| `BROWSER_UA` / `FACEBOOK_BOT_UA` / `TWITTER_BOT_UA` | [src/utils/user-agents.ts](../src/utils/user-agents.ts) | サイト固有プラグインで固定 UA を指定する定数群 |
 | `KNOWN_SHORT_HOSTS` | [src/utils/short-urls.ts](../src/utils/short-urls.ts) | Fastify モード（`followRedirects: false`）でも `resolveRedirect()` で HEAD/GET 解決する公式短縮 URL ホストの Set |
 | `PLAYER_ALLOW_OEMBED` | [src/utils/player-allow.ts](../src/utils/player-allow.ts) | oEmbed 系プラグインで共通利用する iframe `allow` の readonly safelist |
+| `buildSummaryFromOEmbedResponse` / `createOEmbedPlugin` | [src/utils/oembed-plugin.ts](../src/utils/oembed-plugin.ts) | oEmbed レスポンスからの共通 Summary 構築ヘルパ（`allowPlayer: false`・`allowedIframeHosts` 対応）と宣言型プラグインファクトリ |
+| `composeEmbedPlayerUrl` | [src/utils/embed-player-url.ts](../src/utils/embed-player-url.ts) | `/embed?url=...` の player URL を組み立てる共通ヘルパ |
+| `applyNsfwCardSuppression` / `buildNsfwEmbedResult` | [src/utils/nsfw-card-suppress.ts](../src/utils/nsfw-card-suppress.ts) / [src/utils/nsfw-embed-html.ts](../src/utils/nsfw-embed-html.ts) | NSFW プラグイン共通の card 抑制 + embed フル表示ヘルパ |
+| `renderScaledIframeEmbed` | [src/utils/scaled-iframe-embed.ts](../src/utils/scaled-iframe-embed.ts) | 外部 iframe プレイヤーを CSS scale 縮小ラップする `/embed` HTML 生成 |
+| `escapeHtml` / `escapeAttr` | [src/utils/escape-html.ts](../src/utils/escape-html.ts) | `/embed` HTML 生成用の XSS エスケープヘルパ |
 | `PDF_ICON_DATA_URL` | [src/utils/pdf-icon.ts](../src/utils/pdf-icon.ts) | PDF レスポンス用デフォルトアイコン (data URI) |
 | `withTimeout(promise, ms)` | [src/utils/got.ts](../src/utils/got.ts) | Promise を timeout 付きで race（`finally` で `setTimeout` を必ず clear） |
 | `sanitizeUrl(input, dataUrlLimit?)` | [src/utils/sanitize-url.ts](../src/utils/sanitize-url.ts) | 結果フィールド用 URL のスキーム検証（`https:` / `http:` / `data:` <10KB のみ通す） |

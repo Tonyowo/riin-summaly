@@ -1,6 +1,6 @@
 # riin-summaly 国内网站插件
 
-对应上游 fruitriin/riin-summaly b629d102a51339d2099d2a49ec0470d6dc00dd2f。使用上游内置插件接口、缓存和通用解析。安装时只向 bin/summaly-server.ts 添加两个 import 和一行注册代码。无需新端口或外部服务。
+已同步 fruitriin/riin-summaly 的 `6d731ac`。独立服务在 `bin/summaly-server.ts` 注册插件、预览缓存和站点图标处理。恢复时请按照 AGENTS.md 检查这些步骤，安装脚本只能恢复插件注册。
 
 ## 运行
 

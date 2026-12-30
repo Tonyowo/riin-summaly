@@ -107,12 +107,20 @@ proc.on('exit', code => settle(() => resolve({ stdout, exitCode: code })));
 
 `got` 経路では `rawBody` (バイト列) を `detectEncoding` → `toUtf8` で再変換するが、
 **curl_cffi 経路では Python 側で既にデコード済みのため二重変換しない**。CLI の
-`fetch.py` は `curl_cffi.requests.Response.text` (Content-Type charset または chardet で
-デコード済み) を JSON 文字列に乗せて返す。Node 側は `Buffer.from(body, 'utf8')` で
-固定的に UTF-8 として扱う。
+`fetch.py` は `_decode_body` でデコードした文字列を JSON に乗せて返し、Node 側は
+`Buffer.from(body, 'utf8')` で固定的に UTF-8 として扱う。
 
-non-UTF-8 (古い ISO-8859-1 等) サイトで万が一文字化けが起きた場合は、CLI 側を
-`body_base64` で生バイト列を返すスキーマに拡張するのが正攻法 (現状未実装)。
+`_decode_body` の優先順位は「ヘッダーの charset → `<meta>` の charset（先頭 4 KiB、無ければ 64 KiB）
+→ UTF-8 (厳密) → curl_cffi の `response.encoding` → latin-1」で、Node 側の `detectEncoding` に合わせている。
+
+**落とし穴 (2026-12-22、アサヒビールのレシピのページで文字化け)**:
+
+- curl_cffi の `response.encoding` は、ヘッダーに charset がないと既定の `"utf-8"` を返す。
+  `<meta>` を見ずにこれで `errors="replace"` デコードすると、Shift_JIS のページが U+FFFD だらけになる。
+  U+FFFD に置き換わった文字は Node 側では元に戻せない
+- charset の探索は `<meta>` タグの中に限る。本文全体から `charset=` を探すと、`<meta>` より前にある
+  `<script src="..." charset="UTF-8">` を拾って UTF-8 と誤判定する（Python 側・Node 側の両方にあった）
+- Shift_JIS 系は、ブラウザ (WHATWG Encoding) と同じく上位集合の cp932 で読む（①・髙 などの機種依存文字）
 
 ### TOML config の設計
 
@@ -171,3 +179,28 @@ allowlist の明示性を強制。`uv` 未インストールの production 環�
 - phase12.1: CF Workers proxy fallback (IP block 救援、TLS は CF の固定 fp に依存)
 - phase12.4: yodobashi プラグイン (proxy categories 拡張、TLS は未対応)
 - phase12.5: curl_cffi 統合 (本 knowhow が記録する実験フェーズ)
+
+## 常駐デーモンと IP の固定（phase22.2）
+
+`tools/curl-cffi-fetcher` に常駐デーモン（`fetch-daemon`）を足し、`fetch.py` では検証済みの IP を `CURLOPT_RESOLVE` で固定するようにした。計画は `docs/plans/phase22.2-curl-cffi-daemon-and-impersonate.md` にある。
+
+- **DNS 再バインディング対策:** `assert_public_ip` が検証した IP と、curl が実際に接続する IP を一致させる。リダイレクトの各ホップで検証し直し、RESOLVE を毎回置き換える
+- **curl_cffi 0.15 の注意点:** `Session.get()` は `curl_options` 引数を受け取らず、`session.curl_options` 属性から読む。ホップごとに属性を置き換える
+- **環境変数のプロキシ:** `trust_env=False` だけでは止まらず、libcurl が `HTTPS_PROXY` / `ALL_PROXY` を使った（実際の curl で確認）。`CurlOpt.PROXY=""` と `CurlOpt.NOPROXY="*"` を併せて指定する。プロキシを経由すると名前解決がプロキシ側に移り、RESOLVE が効かない
+- **国際化ドメイン名:** RESOLVE のキーに Unicode のホスト名を入れると、固定に失敗して `Could not resolve host` になる（実際の curl で確認）。`host.encode('idna').decode('ascii')` で punycode にしてから、検証と RESOLVE の両方に使う
+- **デーモンを公開しない:** secret 未設定のまま loopback 以外にバインドすると、外部から叩けるオープンな取得プロキシになる。loopback 以外では secret を必須にし、Node 側の `daemonUrl` も loopback の http だけを許す（デーモンは TLS を話さない）。Content-Type が JSON 以外なら 415 を返し、ブラウザからの simple POST を受け付けない
+- **認証の前に資源を使い切らせない:** `ThreadingMixIn` はスレッド数に上限がなく、ハンドラには既定のタイムアウトもない。ハンドラのタイムアウト、同時接続数の上限、`request_queue_size` の 3 つを設定する
+- **署名の比較:** `hmac.compare_digest` は、非 ASCII を含む str を渡すと TypeError を出す。hex の正規表現で先に検証し、bytes 同士で比較する
+- **UDS:** bind から chmod までの隙間は `umask(0o177)` で閉じる。親ディレクトリの所有者と権限を検証し、稼働中のデーモンのソケットは unlink しない（先に connect して確かめる）
+- **中断:** Node 側が hedge で負けて中断しても、デーモンは取得を止められない。Node が送るタイムアウトを Node 側で中断する時刻以下にそろえ、取得が終わった時点でクライアントが切断済みなら、応答を書かずに捨てる
+
+## 自宅回線リレーの守り方（phase23.1）
+
+自宅のマシンを取得経路に使うと、デーモンへ渡る URL は攻撃者が選べる。プライベート IP を断るだけでは、自宅を守りきれない。レビューで見つかった抜け道と対策を残す。
+
+- **WAN IPv4 へのヘアピン:** 一般的な NAT 環境では、NIC が WAN の IP を持たない。そのため、NIC から拒否リストを作るだけでは、自分のドメインを自宅の WAN IP に向けた URL を通してしまい、ルータの管理画面に届く。WAN の保護（`--deny-cidrs` か `--wan-ip-url`）がない状態での起動は拒否する
+- **再検出の失敗:** 拒否リストを定期的に作り直すとき、失敗や 0 件を「空」として上書きすると、その間は素通しになる（fail-open）。失敗と 0 件を区別し、どちらの場合も前回の値を保持する
+- **IPv6 の委譲プレフィックス:** /64 で一律に断ると、/56 や /60 を受け取っている家庭では、別の /64 にある機器に届く。委譲されたプレフィックス全体を `--deny-cidrs` で指定する
+- **埋め込み IPv4:** Python 3.14 の `ipaddress` は、`64:ff9b::c0a8:101`（NAT64 に包んだ 192.168.1.1）を `is_global=True` と判定する。IPv4-mapped と同じく、埋め込まれた IPv4 を取り出してから判定する
+- **発火条件:** 「ほかの経路が全滅したら自宅経由」だけでは、404 のような確定的な失敗まで自宅へ流れ、任意の URL で自宅の IP を相手に知らせてしまう。確定的な失敗を含む全滅では発火させない。また、1 回勝っただけで経路学習キャッシュの champion になると、そのまま常用経路になるため、学習しない
+- **ロックの中の I/O:** 拒否リストの再検出（`ip addr`、WAN IP の取得）をロックの中で行うと、その間すべてのリクエストが止まる。検出はロックの外で行い、差し替えだけをロックの中で行う

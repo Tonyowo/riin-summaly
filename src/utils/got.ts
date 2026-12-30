@@ -15,6 +15,7 @@ import {
 	type FetchStrategyFn,
 } from '@/utils/hedged-fetch.js';
 import { getHedgeSuppressCache, DEFAULT_HEDGE_SUPPRESS_TTL_MS } from '@/utils/hedge-suppress.js';
+import { resetIconCache } from '@/utils/icon-cache.js';
 
 /**
  * Hedged race の champion 単独猶予期間 (phase18)。
@@ -27,7 +28,7 @@ export const DEFAULT_HEDGED_THRESHOLD_MS = 5000;
  *
  * `categorizeError` が `/aborted/i` で `timeout` カテゴリに誤分類するのを避けるため、
  * 専用 Error name `'HedgeAbortedError'` を持たせて `categorizeError` 内で別扱いする。
- * (M-2 review feedback: abort 由来 cancel と真の timeout を区別して経路コスト分析の精度を保つ)
+ * abort 由来 cancel と真の timeout を区別し、経路コスト分析の精度を保つ。
  */
 export class HedgeAbortedError extends Error {
 	constructor(reason = 'aborted by hedge race winner') {
@@ -64,10 +65,12 @@ const HEDGED_FINAL_CATEGORIES: ReadonlySet<SummalyErrorCategory> = new Set<Summa
 /**
  * `categorizeError` ベースの final error 判定 (hedge fire skip 用)。
  */
-function isFinalError(err: unknown): boolean {
+export function isFinalError(err: unknown): boolean {
 	const message = err instanceof Error ? err.message : undefined;
 	const name = err instanceof Error ? err.name : undefined;
 	const statusCode = err instanceof StatusError ? err.statusCode : undefined;
+	// 410 Gone はリンク切れ確定として 404 と同様に扱う（Stage 2 リレー等への流出防止）
+	if (statusCode === 410 || (message != null && /^\s*410\b/.test(message))) return true;
 	const category = categorizeError(message, name, statusCode);
 	return HEDGED_FINAL_CATEGORIES.has(category);
 }
@@ -81,6 +84,8 @@ export let agent: Got.Agents = {};
 export function setAgent(_agent: Got.Agents) {
 	// eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
 	agent = _agent || {};
+	// 外部 agent の設定・解除で SSRF 境界が変わるため favicon キャッシュを連動リセットする
+	resetIconCache();
 }
 
 /**
@@ -88,16 +93,43 @@ export function setAgent(_agent: Got.Agents) {
  * SSRF ガード解除判定とデフォルト agent 選択の両方からこの関数を参照することで、
  * ロジックの分散を防ぐ。
  */
-function isExternalAgentSet(): boolean {
+export function isExternalAgentSet(): boolean {
 	return Object.keys(agent).length > 0;
 }
 
 /**
+ * `viaCurlCffi` 等で既に UTF-8 文字列へデコード済みであることを示す内部シンボル。
+ * `scpaping()` が二重のエンコーディング検出・変換をスキップするために使う。
+ */
+export const PREDECODED_UTF8 = Symbol('predecodedUtf8');
+
+/**
  * `setAgent` で外部 agent が設定されていればそれを返し、無ければ keep-alive デフォルト agent を返す。
  */
-function getEffectiveAgent(): Got.Agents {
+export function getEffectiveAgent(): Got.Agents {
 	if (isExternalAgentSet()) return agent;
 	return { http: defaultHttpAgent, https: defaultHttpsAgent };
+}
+
+/**
+ * レスポンスの接続先 IP が public unicast かを検証する。
+ * `SUMMALY_ALLOW_PRIVATE_IP=true` または外部 agent 設定時はバイパスする。
+ */
+export function assertPublicIpResponse(remoteIp: string | undefined): void {
+	const allowPrivateIp = process.env.SUMMALY_ALLOW_PRIVATE_IP === 'true' || isExternalAgentSet();
+	if (allowPrivateIp || remoteIp == null) return;
+	let ip: IPv4 | IPv6;
+	try {
+		ip = ipaddr.parse(remoteIp);
+	} catch {
+		throw new StatusError(`Invalid IP ${remoteIp}`, 500, 'Invalid IP');
+	}
+	if (ip.kind() === 'ipv6' && (ip as IPv6).isIPv4MappedAddress()) {
+		ip = (ip as IPv6).toIPv4Address();
+	}
+	if (ip.range() !== 'unicast') {
+		throw new StatusError(`Private IP rejected ${remoteIp}`, 400, 'Private IP Rejected');
+	}
 }
 
 export type GotOptions = {
@@ -208,21 +240,36 @@ export async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, mes
  *
  * `null` 戻り値 = ゲート不通過 (config 上使えない経路、hedge race では gate_failed として扱う)。
  * `throw` = 実行時失敗 (hedge race では error として扱う)。
- *
- * **phase18 変更点 (Step 2)**: phase14 の `forceX` フラグ + 段階的 cascade を廃止し、
- * 各 strategy は **独立した fetch** として hedge race に並列投入される。`domains` allowlist は
- * Step 4 で撤廃されるため、ゲートは config 有効性 (`enabled`) と protocol チェックのみ。
+ * 各 strategy は独立した fetch として並列投入され、ゲートは config 有効性 (`enabled`) と protocol チェックのみ
+ * (詳細は `docs/knowhow/hedged-fallback.md`)。
  *
  * **AbortSignal**: hedged race の勝者確定後 cancellation のために伝搬。各経路で best-effort の
  * 中断を行う (`getResponse` は got リクエスト abort、`viaCurlCffi` は subprocess SIGKILL)。
  */
+/**
+ * curl_cffi / home_relay 経路では、プラグインが固定した UA (`pinnedUserAgent`) 以外の UA を外す。
+ * impersonate は TLS 指紋とブラウザの UA を揃えて送るため、SummalyBot などの UA で上書きすると
+ * 食い違いを WAF に検出され、yodobashi などは応答を止める (curl 28)。
+ */
+export function stripUnpinnedUserAgent<T extends { headers?: GotOptions['headers'] }>(args: T, uaPinned: boolean): T {
+	if (uaPinned || args.headers == null) return args;
+	const headers: GotOptions['headers'] = {};
+	for (const [name, value] of Object.entries(args.headers)) {
+		if (name.toLowerCase() === 'user-agent') continue;
+		headers[name] = value;
+	}
+	return { ...args, headers };
+}
+
 async function fetchByStrategy(
 	args: Omit<GotOptions, 'method'>,
 	strategy: DomainStrategy,
 	fallback: FallbackUaConfig | undefined,
 	proxyCfg: import('@/utils/proxy-fallback.js').ProxyFallbackConfig | undefined,
 	curlCffiCfg: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig | undefined,
+	homeRelayCfg: import('@/utils/home-relay.js').HomeRelayConfig | undefined,
 	signal: AbortSignal,
+	uaPinned = false,
 ): Promise<Got.Response<string> | null> {
 	if (strategy === 'default') {
 		return await getResponse({ ...args, method: 'GET' }, signal);
@@ -242,12 +289,19 @@ async function fetchByStrategy(
 		const { viaProxyWorker } = await import('@/utils/proxy-fallback.js');
 		return await viaProxyWorker({ ...args, method: 'GET' }, proxyCfg, signal);
 	}
-	// strategy === 'curl_cffi' (DomainStrategy のユニオン型を網羅)
-	if (curlCffiCfg == null || !curlCffiCfg.enabled) return null;
+	if (strategy === 'curl_cffi') {
+		if (curlCffiCfg == null || !curlCffiCfg.enabled) return null;
+		const targetUrl = new URL(args.url);
+		if (targetUrl.protocol !== 'https:') return null;
+		const { viaCurlCffi } = await import('@/utils/curl-cffi-fetch.js');
+		return await viaCurlCffi({ ...stripUnpinnedUserAgent(args, uaPinned), method: 'GET' }, curlCffiCfg, signal);
+	}
+	// strategy === 'home_relay'
+	if (homeRelayCfg == null || !homeRelayCfg.enabled || homeRelayCfg.secret === '') return null;
 	const targetUrl = new URL(args.url);
 	if (targetUrl.protocol !== 'https:') return null;
-	const { viaCurlCffi } = await import('@/utils/curl-cffi-fetch.js');
-	return await viaCurlCffi({ ...args, method: 'GET' }, curlCffiCfg, signal);
+	const { viaHomeRelay } = await import('@/utils/home-relay.js');
+	return await viaHomeRelay({ ...stripUnpinnedUserAgent(args, uaPinned), method: 'GET' }, homeRelayCfg, signal);
 }
 
 /**
@@ -265,7 +319,7 @@ async function fetchByStrategy(
  *
  * **全 gate_failed のときの recState ハンドリング**: `HedgedRaceAllFailedError` の causes が
  * すべて「gate failed (no strategy enabled)」のとき (= config 上使える経路がない、判別不能な中立状態)、
- * `recState.gateFailedNeutral = true` をセットして cache hit エントリを温存する (phase14 中立性の維持)。
+ * `recState.gateFailedNeutral = true` をセットして cache hit エントリを温存する。
  *
  * `recordKey` の選定 (lookup 直後に決定): cache hit あれば `hit.hitKey`、cache miss なら 1-seg pathKey。
  * 早期設定の理由: hedge race throw 経路でも summaly() catch が recordFailure(recordKey) を呼べるように。
@@ -276,13 +330,14 @@ async function fetchResponse(
 	fallback: FallbackUaConfig | undefined,
 	proxyCfg: import('@/utils/proxy-fallback.js').ProxyFallbackConfig | undefined,
 	curlCffiCfg: import('@/utils/curl-cffi-fetch.js').CurlCffiFallbackConfig | undefined,
+	homeRelayCfg: import('@/utils/home-relay.js').HomeRelayConfig | undefined,
 ): Promise<Got.Response<string>> {
 	// 経路学習キャッシュ fast path
 	//
 	// **設計**: scpaping は `cache.recordX` を直接呼ばず、`opts._cacheRecording` に context を埋めて
 	// summaly() に伝達する。summaly() が Summary 確定後 (thin 判定込みで) 一括判定して record する。
 	// 理由: HTTP 層 recordSuccess + Summary 層 recordFailure の重複で連続失敗カウンタが
-	// 閾値到達できない問題を解消するため (Step 2b 後半 設計修正)。
+	// 閾値到達できない問題を解消するため (詳細は `docs/knowhow/domain-strategy-cache.md`)。
 	//
 	// 注: `pathKeysOf` は `URL.hostname` を使うため **port は pathKey に含まれない**
 	// (`localhost:3060` と `localhost:3061` は同じ `'localhost'` キーを共有する)。
@@ -307,7 +362,7 @@ async function fetchResponse(
 	const champion: DomainStrategy = hit?.entry.strategy ?? 'default';
 
 	// phase20.3 hedge 負の学習: 全経路失敗の実績がある host は TTL の間 challenger fan-out を
-	// 抑制する (champion のみ発火 = phase18 以前の単発リクエスト相当。復活は champion 成功で即検知)
+	// 抑制する (champion のみ発火。復活は champion 成功で即検知)
 	const suppressCache = getHedgeSuppressCache();
 	let suppressHost: string | undefined;
 	try {
@@ -318,15 +373,55 @@ async function fetchResponse(
 	} catch { /* URL parse 失敗時は抑制機構をバイパス (取得自体は下流で失敗する) */ }
 	const suppressed = suppressHost != null && suppressCache.isSuppressed(suppressHost);
 
-	const challengers = suppressed ? [] : ALL_STRATEGIES.filter((s) => s !== champion);
+	const homeRelayEnabled = homeRelayCfg?.enabled === true && homeRelayCfg.secret !== '';
+	const onlyOnFallback = homeRelayCfg?.onlyOnFallback ?? true;
+	// onlyOnFallback 時は過去の学習エントリが残っていても home_relay を Stage 1 champion にしない
+	const effectiveChampion: DomainStrategy = (onlyOnFallback && homeRelayEnabled && champion === 'home_relay')
+		? 'default'
+		: champion;
+	let challengers: DomainStrategy[];
+	let fallbackChallengers: DomainStrategy[] = [];
+	if (suppressed) {
+		challengers = [];
+	} else if (!homeRelayEnabled) {
+		// 無効時は home_relay を候補から外し、outcomes や実行コストへの影響をゼロにする
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion && s !== 'home_relay');
+	} else if (effectiveChampion === 'home_relay') {
+		challengers = ALL_STRATEGIES.filter((s) => s !== 'home_relay');
+	} else if (onlyOnFallback) {
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion && s !== 'home_relay');
+		fallbackChallengers = ['home_relay'];
+	} else {
+		challengers = ALL_STRATEGIES.filter((s) => s !== effectiveChampion);
+	}
 	const thresholdMs = opts?.hedgedThresholdMs ?? DEFAULT_HEDGED_THRESHOLD_MS;
+	const uaPinned = opts?.pinnedUserAgent != null && opts.pinnedUserAgent !== '';
+	const operationTimeoutMs = args.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT;
+	const operationDeadline = Date.now() + operationTimeoutMs;
 
-	const fetcher: FetchStrategyFn<Got.Response<string>> = (strategy, signal) =>
-		fetchByStrategy(args, strategy, fallback, proxyCfg, curlCffiCfg, signal);
+	const fetcher: FetchStrategyFn<Got.Response<string>> = async (strategy, signal) => {
+		const remainingMs = operationDeadline - Date.now();
+		if (remainingMs <= 0) {
+			throw new Error(`operation timeout exceeded (${operationTimeoutMs}ms)`);
+		}
+		const boundedArgs = {
+			...args,
+			operationTimeout: remainingMs,
+			responseTimeout: Math.min(args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT, remainingMs),
+		};
+		return await fetchByStrategy(boundedArgs, strategy, fallback, proxyCfg, curlCffiCfg, homeRelayCfg, signal, uaPinned);
+	};
 
 	try {
 		const result = await hedgedRace(
-			{ champion, challengers, thresholdMs, isFinalError },
+			{
+				champion: effectiveChampion,
+				challengers,
+				fallbackChallengers,
+				thresholdMs,
+				isFinalError,
+				deadlineMs: operationDeadline,
+			},
 			fetcher,
 			() => true, // HTTP 層では取得成功 = valid (thin 判定は summary 層)
 		);
@@ -336,6 +431,10 @@ async function fetchResponse(
 			recState.hedgeFired = result.hedgeFired;
 			recState.hedgeOutcomes = result.outcomes;
 			recState.hedgeLatencyMs = result.latencyMs;
+			// onlyOnFallback 時の勝利を学習すると次回から常用経路になるため記録をスキップする
+			if (onlyOnFallback && result.winnerStrategy === 'home_relay') {
+				recState.skipRecordSuccess = true;
+			}
 		}
 
 		// 取得成功 = host は生きている。抑制エントリがあれば即解除 (復活の自動検知)
@@ -378,7 +477,9 @@ async function fetchResponse(
 			//   延長しない (sliding 化すると「後から一部経路だけ復活」を TTL 失効後の 1 burst で
 			//   再発見できなくなる) ことをどちらか一方の regress からも守る
 			// - `!allGateFailed`: config 不備の中立状態は host の生死と無関係
-			if (err.hedgeFired && !suppressed && !allGateFailed && suppressHost != null) {
+			// - `!hasFinalCause`: 404 / 410 / unsupported_type 等の URL 単位の確定エラーを含む場合はホスト障害ではないため抑制しない
+			const hasFinalCause = err.causes.some((c) => isFinalError(c.error));
+			if (err.hedgeFired && !suppressed && !allGateFailed && !hasFinalCause && suppressHost != null) {
 				const all429 = err.causes.length > 0 && err.causes.every((c) =>
 					c.error instanceof Error && /^\s*429/.test(c.error.message),
 				);
@@ -392,7 +493,7 @@ async function fetchResponse(
 					recState.hedgeSuppressAll429 = all429;
 				}
 			}
-			const championCause = err.causes.find((c) => c.strategy === champion);
+			const championCause = err.causes.find((c) => c.strategy === effectiveChampion);
 			if (championCause != null && championCause.error instanceof Error) {
 				throw championCause.error;
 			}
@@ -436,7 +537,8 @@ export async function scpaping(
 	// 段階構造: ① default UA → ② fallback UA → ③ proxy worker → ④ curl_cffi
 	const curlCffiCfg = opts?.curlCffiFallback;
 	const proxyCfg = opts?.proxyFallback;
-	const response = await fetchResponse(args, opts, fallback, proxyCfg, curlCffiCfg);
+	const homeRelayCfg = opts?.homeRelay;
+	const response = await fetchResponse(args, opts, fallback, proxyCfg, curlCffiCfg, homeRelayCfg);
 
 	const format = directImageType.exec(response.headers['content-type'] ?? '')?.[1].toLowerCase();
 	if (opts?.allowDirectImage && format) {
@@ -458,8 +560,17 @@ export async function scpaping(
 		};
 	}
 
-	const encoding = detectEncoding(response.rawBody);
-	const body = toUtf8(response.rawBody, encoding);
+	let body: string;
+	if ((response as unknown as Record<symbol, unknown>)[PREDECODED_UTF8] === true) {
+		// curl_cffi 経路は CLI 側で既に UTF-8 デコード済みのため二重検出・二重変換をスキップ
+		body = response.body;
+	} else {
+		const contentType = typeof response.headers['content-type'] === 'string'
+			? response.headers['content-type']
+			: undefined;
+		const encoding = detectEncoding(response.rawBody, contentType);
+		body = toUtf8(response.rawBody, encoding);
+	}
 	const $ = cheerio.load(body);
 
 	return {
@@ -500,25 +611,39 @@ async function parsePdfTitle(rawBody: Uint8Array): Promise<{ title?: string }> {
 	}
 }
 
-export async function get(url: string) {
+export async function get(
+	url: string,
+	opts?: Pick<GeneralScrapingOptions, 'userAgent' | 'pinnedUserAgent' | 'responseTimeout' | 'operationTimeout'>,
+) {
+	const ua = opts?.pinnedUserAgent || opts?.userAgent;
 	const res = await getResponse({
 		url,
 		method: 'GET',
 		headers: {
 			'accept': '*/*',
+			...(ua ? { 'user-agent': ua } : {}),
 		},
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
 	});
 
 	return res.body;
 }
 
-export async function head(url: string) {
+export async function head(
+	url: string,
+	opts?: Pick<GeneralScrapingOptions, 'userAgent' | 'pinnedUserAgent' | 'responseTimeout' | 'operationTimeout'>,
+) {
+	const ua = opts?.pinnedUserAgent || opts?.userAgent;
 	return await getResponse({
 		url,
 		method: 'HEAD',
 		headers: {
 			'accept': '*/*',
+			...(ua ? { 'user-agent': ua } : {}),
 		},
+		responseTimeout: opts?.responseTimeout,
+		operationTimeout: opts?.operationTimeout,
 	});
 }
 
@@ -553,64 +678,54 @@ export async function getJson(
 }
 
 export async function getResponse(args: GotOptions, externalSignal?: AbortSignal) {
+	if (externalSignal?.aborted) {
+		throw new HedgeAbortedError();
+	}
+
 	const timeout = args.responseTimeout ?? DEFAULT_RESPONSE_TIMEOUT;
 	const operationTimeout = args.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT;
 
 	const abort = new AbortController();
-	// 外部 signal (hedged race の勝者確定後 cancellation 等) を内部 controller にリンク。
-	// abort listener は once: true で leak しない。HedgeAbortedError 専用名で categorizeError 誤分類を防ぐ。
+	let onExternalAbort: (() => void) | undefined;
 	if (externalSignal != null) {
-		if (externalSignal.aborted) {
-			abort.abort(new HedgeAbortedError().message);
-		} else {
-			externalSignal.addEventListener('abort', () => {
-				abort.abort(new HedgeAbortedError().message);
-			}, { once: true });
+		onExternalAbort = () => {
+			abort.abort(new HedgeAbortedError());
+		};
+		externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+	}
+
+	let res: Got.Response<string>;
+	try {
+		const req = got<string>(args.url, {
+			method: args.method,
+			headers: args.headers,
+			body: args.body,
+			timeout: {
+				lookup: timeout,
+				connect: timeout,
+				secureConnect: timeout,
+				socket: timeout,	// read timeout
+				response: timeout,
+				send: timeout,
+				request: operationTimeout,	// whole operation timeout
+			},
+			followRedirect: args.followRedirects,
+			agent: getEffectiveAgent(),
+			http2: false,
+			retry: {
+				limit: 0,
+			},
+			signal: abort.signal,
+		});
+
+		res = await receiveResponse({ req, opts: args, abort });
+	} finally {
+		if (externalSignal != null && onExternalAbort != null) {
+			externalSignal.removeEventListener('abort', onExternalAbort);
 		}
 	}
 
-	const req = got<string>(args.url, {
-		method: args.method,
-		headers: args.headers,
-		body: args.body,
-		timeout: {
-			lookup: timeout,
-			connect: timeout,
-			secureConnect: timeout,
-			socket: timeout,	// read timeout
-			response: timeout,
-			send: timeout,
-			request: operationTimeout,	// whole operation timeout
-		},
-		followRedirect: args.followRedirects,
-		agent: getEffectiveAgent(),
-		http2: false,
-		retry: {
-			limit: 0,
-		},
-		signal: abort.signal,
-	});
-
-	const res = await receiveResponse({ req, opts: args, abort });
-
-	// SUMMALY_ALLOW_PRIVATE_IPはテスト用
-	// TODO: Try moving this to receiveResponse- ATM `got` doesn't provide a means
-	// to check the IP/response header data while streaming the response...
-	const allowPrivateIp = process.env.SUMMALY_ALLOW_PRIVATE_IP === 'true' || isExternalAgentSet();
-	if (!allowPrivateIp && res.ip != null) {
-		let ip: IPv4 | IPv6;
-		try {
-			ip = ipaddr.parse(res.ip);
-		} catch {
-			throw new StatusError(`Invalid IP ${res.ip}`, 500, 'Invalid IP');
-		}
-		if (ip.kind() === 'ipv6' && (ip as IPv6).isIPv4MappedAddress()) {
-			ip = (ip as IPv6).toIPv4Address();
-		}
-		if (ip.range() !== 'unicast') {
-			throw new StatusError(`Private IP rejected ${res.ip}`, 400, 'Private IP Rejected');
-		}
-	}
+	assertPublicIpResponse(res.ip);
 
 	// Check html
 	const contentType = res.headers['content-type'];
@@ -689,8 +804,13 @@ async function receiveResponse<T>(args: {
 	// 応答取得 with ステータスコードエラーの整形
 	const res = await req.catch(e => {
 		const abortReason = args.abort.signal.reason;
-		if (args.abort.signal.aborted && typeof abortReason === 'string' && abortReason.length > 0) {
-			throw new Error(abortReason);
+		if (args.abort.signal.aborted) {
+			if (abortReason instanceof Error) {
+				throw abortReason;
+			}
+			if (typeof abortReason === 'string' && abortReason.length > 0) {
+				throw new Error(abortReason);
+			}
 		}
 
 		if (e instanceof Got.HTTPError) {

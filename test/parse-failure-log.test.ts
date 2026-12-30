@@ -158,6 +158,11 @@ describe('categorizeError (phase11.2)', () => {
 		expect(categorizeError('503 Service Unavailable', 'StatusError', 503)).toBe('origin_error');
 	});
 
+	test('curl 28 の低速打ち切り (Operation too slow) → timeout', () => {
+		expect(categorizeError('curl_cffi (network): Failed to perform, curl: (28) Operation too slow. Less than 1 bytes/sec transferred the last 20 seconds.')).toBe('timeout');
+		expect(categorizeError('home_relay: curl: (28) Connection timed out after 20001 milliseconds')).toBe('timeout');
+	});
+
 	test('TimeoutError / AbortError / CancelError → timeout', () => {
 		expect(categorizeError('timeout', 'TimeoutError')).toBe('timeout');
 		expect(categorizeError('aborted', 'AbortError')).toBe('timeout');
@@ -186,6 +191,13 @@ describe('categorizeError (phase11.2)', () => {
 		// Amazon が Vultr Tokyo IP に対して 200 + 空 content-type を返すケース。
 		// 真の非 HTML と区別して proxy fallback の発火対象 (bot_blocked) に振り分ける。
 		expect(categorizeError('Rejected by type filter undefined')).toBe('bot_blocked');
+	});
+
+	test('proxy / curl_cffi / home_relay 経由の空 content-type → bot_blocked、PDF は unsupported_type のまま', () => {
+		expect(categorizeError('Rejected by type filter  (via proxy)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter  (via curl_cffi)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter  (via home_relay)')).toBe('bot_blocked');
+		expect(categorizeError('Rejected by type filter application/pdf (via proxy)')).toBe('unsupported_type');
 	});
 
 	test('maxSize exceeded メッセージ → content_too_large', () => {
@@ -252,6 +264,10 @@ describe('categorizeError (phase11.2)', () => {
 		expect(categorizeError('cheerio internal error')).toBe('unknown');
 		expect(categorizeError(undefined, undefined)).toBe('unknown');
 		expect(categorizeError()).toBe('unknown');
+	});
+
+	test('HedgeAbortedError はメッセージに aborted を含んでも timeout ではなく unknown', () => {
+		expect(categorizeError('aborted by hedge race winner', 'HedgeAbortedError')).toBe('unknown');
 	});
 
 	test('statusCode 優先: errorMessage より statusCode の方が信頼できる', () => {

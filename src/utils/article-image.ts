@@ -2,7 +2,7 @@ import type { CheerioAPI } from 'cheerio';
 
 type Entry = Record<string, unknown>;
 
-function imageUrl(value: unknown, base: URL): string | null {
+export function imageUrl(value: unknown, base: URL): string | null {
 	if (typeof value !== 'string' || !value.trim()) return null;
 	try {
 		const u = new URL(value.trim(), base);

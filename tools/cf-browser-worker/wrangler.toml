@@ -1,0 +1,32 @@
+name = "summaly-browser"
+main = "src/index.ts"
+compatibility_date = "2026-04-01"
+
+# Workers Logs: 描画の発火回数とブラウザ時間を数えるために有効にする。
+# invocation_logs = false にしても、Cloudflare は console.log の各行に
+# リクエスト URL ($workers.event.request.url) を付けて保存するため、
+# 対象 URL はリクエスト URL には載せず POST /render の JSON ボディだけで渡す。
+# [observability.traces] は有効にしない (fetch のスパンの属性に URL が入りうる)。
+[observability]
+enabled = true
+
+[observability.logs]
+invocation_logs = false
+
+[browser]
+binding = "BROWSER"
+
+[[durable_objects.bindings]]
+name = "BROWSER_QUOTA"
+class_name = "BrowserQuotaDO"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["BrowserQuotaDO"]
+
+[vars]
+TIMESTAMP_WINDOW_MS = "300000"
+DAILY_BROWSER_SECONDS = "480"
+MAX_HEAD_BYTES = "131072"
+GOTO_TIMEOUT_MS = "10000"
+MAX_CONCURRENCY = "2"
