@@ -15,6 +15,7 @@
 import './setup-version.js';
 
 import process from 'node:process';
+import { officialIndex } from '../cn/official-index.mjs';
 import { browserCards } from '../cn/browser-cards.mjs';
 import { fetchBrowserRenderHead } from '../src/utils/browser-render-fallback.js';
 import { head } from '../src/utils/got.js';
@@ -64,13 +65,14 @@ app.setErrorHandler((err, req, reply) => {
 });
 
 const previews = await openCache('data/public-previews.json');
+const index = await officialIndex('data/people-news.json');
 const cards = browserCards(cfg.summaly.browserRender, await openCache('data/browser-cards.json'),
 	fetchBrowserRenderHead, parseGeneral, head, (info: object) => app.log.info(info, 'background browser card'));
-app.addHook('onClose', async () => Promise.all([previews.flush(), cards.close()]));
+app.addHook('onClose', async () => Promise.all([previews.flush(), cards.close(), index.close()]));
 cfg.summaly.plugins = [...(cfg.summaly.plugins ?? []), ...createPlugins(general, undefined, previews)];
 app.addHook('preSerialization', async (req, reply, payload) => {
 	if (req.routeOptions.url !== '/' || reply.statusCode !== 200) return payload;
-	return cards.prefer(withSiteIcon(previews.prefer(payload)));
+	return index.prefer(cards.prefer(withSiteIcon(previews.prefer(payload))));
 });
 await app.register(Summaly, cfg.summaly);
 

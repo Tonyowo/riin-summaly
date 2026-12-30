@@ -28,3 +28,4 @@ data/parse-failures-blocked.jsonl
 data/public-previews.json*
 data/previews.sqlite*
 data/browser-cards.json*
+data/people-news.json*
